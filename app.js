@@ -156,6 +156,14 @@ async function initializeAppFromSupabase() {
     } catch (err) {
         console.error("Error loading app state from Supabase:", err);
         if (err.statusCode === 401) setAuth(null);
+        if (authUser?.role === 'student' && err.statusCode === 404) {
+            setAuth(null);
+            showToast(
+                'Your sign-in is valid, but your student record was not found. Ask an administrator to restore your student record using the same student ID and email.',
+                'error'
+            );
+            return false;
+        }
         showToast(err.message || 'Unable to load the shared database.', 'error');
         return false;
     }
@@ -1155,7 +1163,8 @@ async function loginWithBackend(identifier, password) {
       accessToken: result.access_token,
       expiresAt: result.expires_at
     });
-    await initializeAppFromSupabase();
+    const initialized = await initializeAppFromSupabase();
+    if (!initialized) return;
     showToast(`Welcome back, ${result.user.name}!`, 'success');
   } catch (error) {
     showToast(error.message || 'Unable to sign in.', 'error');
