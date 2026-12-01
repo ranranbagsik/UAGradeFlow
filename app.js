@@ -1141,8 +1141,16 @@ async function loginWithBackend(identifier, password) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ identifier, password })
     });
-    const result = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(result.error || 'Invalid account credentials.');
+    const contentType = response.headers.get('content-type') || '';
+    const result = contentType.includes('application/json')
+      ? await response.json().catch(() => ({}))
+      : {};
+    if (!response.ok) {
+      const message = result.error || (contentType.includes('application/json')
+        ? 'Invalid account credentials.'
+        : `The sign-in service returned an unexpected response (HTTP ${response.status}). Check the Vercel API deployment and environment settings.`);
+      throw new Error(message);
+    }
     setAuth(result.user, {
       accessToken: result.access_token,
       expiresAt: result.expires_at

@@ -10,6 +10,7 @@ const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY;
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const configuredAppBaseUrl = (process.env.APP_BASE_URL || `http://localhost:${PORT}`).replace(/\/+$/, '');
 let PASSWORD_RESET_REDIRECT;
+const startupConfigurationErrors = [];
 
 const DATA_TABLES = new Set([
   'settings',
@@ -36,17 +37,17 @@ const projectDirectory = __dirname;
 const ALLOWED_ROLES = ['administrator', 'teacher', 'student'];
 
 if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
-  console.error('Missing Supabase configuration. Set SUPABASE_URL and SUPABASE_ANON_KEY.');
-  process.exit(1);
+  startupConfigurationErrors.push('Missing Supabase configuration. Set SUPABASE_URL and SUPABASE_ANON_KEY.');
 }
 
-try {
-  if (new URL(SUPABASE_URL).protocol !== 'https:') {
-    throw new Error('SUPABASE_URL must use HTTPS.');
+if (SUPABASE_URL) {
+  try {
+    if (new URL(SUPABASE_URL).protocol !== 'https:') {
+      throw new Error('SUPABASE_URL must use HTTPS.');
+    }
+  } catch (error) {
+    startupConfigurationErrors.push(`Invalid SUPABASE_URL: ${error.message}`);
   }
-} catch (error) {
-  console.error(`Invalid SUPABASE_URL: ${error.message}`);
-  process.exit(1);
 }
 
 try {
@@ -60,7 +61,11 @@ try {
   }
   PASSWORD_RESET_REDIRECT = `${appUrl.origin}/`;
 } catch (error) {
-  console.error(`Invalid APP_BASE_URL: ${error.message}`);
+  startupConfigurationErrors.push(`Invalid APP_BASE_URL: ${error.message}`);
+}
+
+if (startupConfigurationErrors.length && require.main === module) {
+  console.error(startupConfigurationErrors.join(' '));
   process.exit(1);
 }
 
@@ -120,7 +125,10 @@ function requireServiceRole() {
   if (!SUPABASE_SERVICE_ROLE_KEY) {
     throw Object.assign(
       new Error('Server authentication is not configured.'),
-      { statusCode: 503 }
+      {
+        statusCode: 503,
+        publicMessage: 'Supabase server access is not configured. Add SUPABASE_SERVICE_ROLE_KEY to Vercel Environment Variables and redeploy.'
+      }
     );
   }
 }
@@ -1955,6 +1963,15 @@ module.exports = {
     const url = new URL(request.url, `http://${request.headers.host || 'localhost'}`);
     try {
       if (url.pathname.startsWith('/api/')) {
+        if (startupConfigurationErrors.length) {
+          throw Object.assign(
+            new Error(startupConfigurationErrors.join(' ')),
+            {
+              statusCode: 503,
+              publicMessage: 'Server configuration is incomplete or invalid. Check SUPABASE_URL, SUPABASE_ANON_KEY, and APP_BASE_URL in Vercel Environment Variables, then redeploy.'
+            }
+          );
+        }
         await handleApiRequest(request, response, url);
         return;
       }
@@ -1965,7 +1982,7 @@ module.exports = {
       if (statusCode >= 500) console.error('Request failed:', error.message);
       response.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8' });
       response.end(JSON.stringify({
-        error: statusCode >= 500 ? 'The request could not be completed.' : (error.message || 'Request failed.')
+        error: error.publicMessage || (statusCode >= 500 ? 'The request could not be completed.' : (error.message || 'Request failed.'))
       }));
     }
   },
