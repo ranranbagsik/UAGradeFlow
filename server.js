@@ -328,7 +328,7 @@ async function syncVerifiedTeacherEmail(profile, authUser) {
   await adminRestRequest('profiles', 'PATCH', { email }, { id: `eq.${profile.id}` });
   const updatedTeacher = { ...teacher, email };
   delete updatedTeacher.pendingEmail;
-  await adminRestRequest('teachers', 'POST', [{ id: profile.username, data: updatedTeacher, updated_at: new Date().toISOString() }]);
+  await adminRestRequest('teachers', 'PATCH', { data: updatedTeacher, updated_at: new Date().toISOString() }, { id: `eq.${profile.username}` });
   return { ...profile, email };
 }
 
@@ -1263,7 +1263,7 @@ async function handleAuthRequest(request, response, url) {
       ...(emailChange ? { pendingEmail: email } : {})
     };
     await updateAuthUserById(profile.id, { user_metadata: { ...(authUserMetadata(await getAuthUserById(profile.id))), username, name } });
-    await adminRestRequest('teachers', 'POST', [{ id: username, data: updated, updated_at: new Date().toISOString() }]);
+    await adminRestRequest('teachers', 'PATCH', { data: updated, updated_at: new Date().toISOString() }, { id: `eq.${username}` });
     return sendJson(response, 200, { success: true, teacher: updated, ...(emailChange || {}) });
   }
 
@@ -1309,7 +1309,7 @@ async function handleAuthRequest(request, response, url) {
       } else if (old.status === 'inactive' && !nextById.has(old.id)) nextById.set(old.id, old);
     }
     const updated = { ...teacher, assignments: [...nextById.values()], assignmentHistory };
-    await adminRestRequest('teachers', 'POST', [{ id: username, data: updated, updated_at: new Date().toISOString() }]);
+    await adminRestRequest('teachers', 'PATCH', { data: updated, updated_at: new Date().toISOString() }, { id: `eq.${username}` });
     return sendJson(response, 200, { success: true, assignments: activeTeacherAssignments(updated) });
   }
 
@@ -1329,7 +1329,7 @@ async function handleAuthRequest(request, response, url) {
     const updated = { ...teacher, status, statusChangedAt: new Date().toISOString() };
     await updateAuthUserById(profile.id, { ban_duration: status === 'inactive' ? '876000h' : 'none' });
     try {
-      await adminRestRequest('teachers', 'POST', [{ id: username, data: updated, updated_at: new Date().toISOString() }]);
+      await adminRestRequest('teachers', 'PATCH', { data: updated, updated_at: new Date().toISOString() }, { id: `eq.${username}` });
     } catch (error) {
       await updateAuthUserById(profile.id, { ban_duration: status === 'inactive' ? 'none' : '876000h' }).catch(() => {});
       throw error;
