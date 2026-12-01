@@ -1658,11 +1658,11 @@ async function handleApiRequest(request, response, url) {
 
     if (
       recordId &&
-      tableName === 'students' &&
+      ['students', 'grades'].includes(tableName) &&
       decodeURIComponent(recordId) !== profile.studentId
     ) {
       sendJson(response, 403, {
-        error: 'You are not authorized to access this student record.'
+        error: 'Students may only request their own records.'
       });
       return;
     }
@@ -1802,6 +1802,30 @@ async function handleApiRequest(request, response, url) {
       const [sectionId, subjectId] = decodedId.split('|');
       if (!teacherHasAssignment(teacherRecord, sectionId, subjectId)) return sendJson(response, 404, { error: 'Class is outside your teaching assignments.' });
     }
+
+    // A student's own row is authorized by the verified JWT student number
+    // above. Read that single row with the server key so app behavior does not
+    // depend on a student SELECT policy being present or correctly applied.
+    if (profile.role === 'student' && ['students', 'grades'].includes(tableName)) {
+      const rows = await adminRestRequest(
+        tableName,
+        'GET',
+        undefined,
+        { id: `eq.${decodedId}` }
+      );
+      const record = Array.isArray(rows)
+        ? rows.find(row => String(row.id) === decodedId)
+        : null;
+
+      if (!record) {
+        sendJson(response, 404, { error: 'Record not found.' });
+        return;
+      }
+
+      sendJson(response, 200, record);
+      return;
+    }
+
     const data = await supabaseRequest(
       tableName,
       'GET',
