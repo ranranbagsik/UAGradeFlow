@@ -1,15 +1,32 @@
 const SUPABASE_API = '/api/tables';
+const AUTH_SESSION_KEY = 'ua_gradeflow_v6_session';
+let settingsRecordId = null;
+let recoveryMode = false;
+let recoveryAccessToken = '';
+let recoveryLinkError = '';
+
+// Supabase returns recovery credentials in the URL fragment. Capture them only
+// in memory and immediately remove them from the visible address bar.
+{
+  const hash = window.location?.hash || '';
+  if (hash.startsWith('#')) {
+    const recoveryParams = new URLSearchParams(hash.slice(1));
+    if (recoveryParams.get('type') === 'recovery' || recoveryParams.has('error_code')) {
+      recoveryMode = true;
+      recoveryAccessToken = recoveryParams.get('access_token') || '';
+      recoveryLinkError = recoveryParams.get('error_description') || '';
+      try {
+        window.history?.replaceState(null, '', `${window.location.pathname || '/'}${window.location.search || ''}`);
+      } catch {}
+    }
+  }
+}
 
 /* ==========================================================================
    1. DATA MODELS & LOCAL STORAGE MANAGEMENT
    ========================================================================== */
 const STORAGE_KEY = 'ua_gradeflow_v6_store';
 const AUTH_KEY = 'ua_gradeflow_v6_auth';
-const savedAuth = sessionStorage.getItem(AUTH_KEY);
-if (savedAuth) {
-  authUser = JSON.parse(savedAuth);
-}
-
 const COURSES = [
   { code: 'BSIT', name: 'BS Information Technology' },
   { code: 'BSCS', name: 'BS Computer Science' },
@@ -37,38 +54,45 @@ const DEFAULT_MINORS = [
 
 // Save a specific table's item or entire state
 async function syncTableToSupabase(tableName, recordId, dataObject) {
+    const session = getAuthSession();
+    if (!session?.accessToken) throw new Error('Please sign in before saving database changes.');
     const response = await fetch(`${SUPABASE_API}/${encodeURIComponent(tableName)}/${encodeURIComponent(recordId)}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${session.accessToken}`
+        },
         body: JSON.stringify(dataObject)
     });
     if (!response.ok) {
         const result = await response.json().catch(() => ({}));
-        throw new Error(result.error || `Unable to sync ${tableName} (${response.status}).`);
+        const error = new Error(result.error || `Unable to sync ${tableName} (${response.status}).`);
+        error.statusCode = response.status;
+        throw error;
     }
+    if (response.status === 204) return null;
+    return await response.json().catch(() => null);
 }
 
 //
-async function saveStudentToSupabase(studentData) {
-  try {
-    const studentId = String(studentData.id || studentData.studentNumber);
-    
-    // Write directly to Supabase 'students' table
-    const { data, error } = await supabase
-      .from('students')
-      .upsert({ 
-        id: studentId, 
-        data: studentData, 
-        updated_at: new Date().toISOString() 
-      });
-
-    if (error) throw error;
-    console.log("✅ Student saved successfully to Supabase:", data);
-    showToast('Student saved to database successfully!', 'success');
-  } catch (err) {
-    console.error("❌ Error saving student to Supabase:", err);
-    showToast('Failed to save student to database.', 'error');
+async function saveStudentToSupabase(studentData, provisionAccount = false) {
+  const studentId = String(studentData.id || studentData.studentNumber);
+  if (provisionAccount) {
+    const session = getAuthSession();
+    if (!session?.accessToken) throw new Error('Please sign in before enrolling a student.');
+    const response = await fetch('/api/auth/enroll-student', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session.accessToken}`
+      },
+      body: JSON.stringify({ student: studentData })
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.error || 'Student account could not be enrolled.');
+    return result;
   }
+  await syncTableToSupabase('students', studentId, studentData);
 }
 // ==========================================
 // APPSTATE SUPABASE INTEGRATION
@@ -76,16 +100,48 @@ async function saveStudentToSupabase(studentData) {
 
 async function initializeAppFromSupabase() {
     try {
-        const tables = ['settings', 'subjects', 'courses', 'sections', 'classwork', 'teachers', 'students', 'grades', 'log'];
-        const loaded = await Promise.all(tables.map(async tableName => [
+        const session = getAuthSession();
+        if (!session?.accessToken) {
+            return false;
+        }
+        const authCheck = await fetch('/api/auth/me', {
+            headers: { Authorization: `Bearer ${session.accessToken}` }
+        });
+        if (!authCheck.ok) {
+            setAuth(null);
+            showToast('Your session has expired. Please sign in again.', 'error');
+            return false;
+        }
+        const verifiedSession = await authCheck.json();
+        if (!verifiedSession?.user) {
+            setAuth(null);
+            showToast('Your session could not be verified. Please sign in again.', 'error');
+            return false;
+        }
+        // Treat the server-verified profile as authoritative; sessionStorage is
+        // only a cache and can be edited by the browser user.
+        authUser = verifiedSession.user;
+        sessionStorage.setItem(AUTH_KEY, JSON.stringify(authUser));
+        const studentId = authUser?.studentId || '';
+        const tables = authUser?.role === 'student'
+            ? [
+                ['subjects'], ['courses'], ['sections'],
+                ['students', studentId], ['grades', studentId]
+              ]
+            : [
+                ['settings'], ['subjects'], ['courses'], ['sections'], ['classwork'],
+                ['teachers'], ['students'], ['grades'], ['log']
+              ];
+        const loaded = await Promise.all(tables.map(async ([tableName, recordId]) => [
             tableName,
-            await loadTableFromSupabase(tableName)
+            await loadTableFromSupabase(tableName, recordId)
         ]));
 
         for (const [tableName, rows] of loaded) {
             if (!rows) continue;
             const values = rows.map(row => row.data ?? row);
             if (tableName === 'settings') {
+                settingsRecordId = rows[0]?.id ?? null;
                 appState.settings = values[0] || appState.settings;
             } else if (['subjects', 'courses', 'sections', 'teachers', 'students', 'log'].includes(tableName)) {
                 appState[tableName] = values;
@@ -94,11 +150,139 @@ async function initializeAppFromSupabase() {
             }
         }
 
-        saveState();
+        saveState(false);
         renderApp();
+        return true;
     } catch (err) {
         console.error("Error loading app state from Supabase:", err);
+        if (err.statusCode === 401) setAuth(null);
+        showToast(err.message || 'Unable to load the shared database.', 'error');
+        return false;
     }
+}
+
+async function loadTableFromSupabase(tableName, recordId) {
+    const allowed = new Set(['settings', 'subjects', 'courses', 'sections', 'classwork', 'teachers', 'students', 'grades', 'log']);
+    if (!allowed.has(tableName)) throw new Error('Unknown data table.');
+    const session = getAuthSession();
+    if (!session?.accessToken) throw new Error('Please sign in to load shared data.');
+    const url = recordId
+        ? `${SUPABASE_API}/${encodeURIComponent(tableName)}/${encodeURIComponent(recordId)}`
+        : `${SUPABASE_API}/${encodeURIComponent(tableName)}`;
+    const response = await fetch(url, {
+        headers: { Authorization: `Bearer ${session.accessToken}` }
+    });
+    if (!response.ok) {
+        const result = await response.json().catch(() => ({}));
+        const error = new Error(result.error || `Unable to load ${tableName} (${response.status}).`);
+        error.statusCode = response.status;
+        throw error;
+    }
+    const rows = await response.json();
+    if (recordId) return rows && typeof rows === 'object' ? [rows] : [];
+    return Array.isArray(rows) ? rows : [];
+}
+
+const CURRICULUM_YEAR_LEVELS = ['1st Year', '2nd Year', '3rd Year', '4th Year'];
+const CURRICULUM_SEMESTERS = ['1st Semester', '2nd Semester', 'Summer'];
+
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, ch => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  })[ch]);
+}
+
+function getYearLevelOptions() {
+  return [...new Set([
+    ...CURRICULUM_YEAR_LEVELS,
+    ...(appState.sections || []).map(section => String(section.year || '').trim()).filter(Boolean)
+  ])];
+}
+
+function normalizeSemesterLabel(value) {
+  const text = String(value || '').toLowerCase();
+  if (text.includes('summer')) return 'Summer';
+  if (text.includes('2nd') || text.includes('second')) return '2nd Semester';
+  if (text.includes('1st') || text.includes('first')) return '1st Semester';
+  return '';
+}
+
+function getCurrentCurriculumSemester() {
+  return normalizeSemesterLabel(appState.settings?.term);
+}
+
+function getStudentSubjects(student) {
+  const courseSubjects = (appState.subjects || []).filter(subject => subject.course === student.course);
+  if (authUser?.role === 'teacher') {
+    const faculty = (appState.teachers || []).find(item => (item.username || item.id) === authUser.username);
+    const assigned = new Set((faculty?.assignments || [])
+      .filter(item => String(item.status || 'active').toLowerCase() === 'active' && String(item.sectionId) === String(student.section))
+      .map(item => String(item.subjectId)));
+    return courseSubjects.filter(subject => assigned.has(String(subject.id)));
+  }
+  const gradeRecords = appState.grades?.[student.id] || {};
+  const historicIds = new Set(Object.entries(gradeRecords)
+    .filter(([, record]) => record && Object.keys(record).length > 0)
+    .map(([subjectId]) => String(subjectId)));
+  if (!Array.isArray(student.subjectEnrollments)) {
+    // Preserve the legacy behavior for old subjects, but do not make newly
+    // organized curriculum subjects appear for students enrolled earlier.
+    return courseSubjects.filter(subject =>
+      (!subject.yearLevel || !subject.semester) || historicIds.has(String(subject.id))
+    );
+  }
+
+  const enrolledIds = new Set(student.subjectEnrollments
+    .filter(enrollment => ['enrolled', 'completed'].includes(String(enrollment.status || 'enrolled').toLowerCase()))
+    .map(enrollment => String(enrollment.subjectId)));
+  return courseSubjects.filter(subject => enrolledIds.has(String(subject.id)) || historicIds.has(String(subject.id)));
+}
+
+function getSubjectsForSection(courseCode, sectionId) {
+  const section = appState.sections.find(item => item.id === sectionId);
+  const sectionStudents = appState.students.filter(student => student.section === sectionId);
+  const currentSemester = getCurrentCurriculumSemester();
+  const subjects = appState.subjects.filter(subject => {
+    if (subject.course !== courseCode) return false;
+    const hasExistingGrade = sectionStudents.some(student => {
+      const record = appState.grades?.[student.id]?.[subject.id];
+      return record && Object.keys(record).length > 0;
+    });
+    const explicitlyAssigned = sectionStudents.some(student =>
+      (student.subjectEnrollments || []).some(item => item.subjectId === subject.id && item.status !== 'Dropped')
+    );
+    const isLegacy = !subject.yearLevel || !subject.semester;
+    const matchesOffering = section && subject.yearLevel === section.year && subject.semester === currentSemester && subject.status !== 'inactive';
+    return isLegacy || matchesOffering || explicitlyAssigned || hasExistingGrade;
+  });
+  if (authUser?.role === 'teacher') {
+    const faculty = (appState.teachers || []).find(item => (item.username || item.id) === authUser.username);
+    const assignedIds = new Set((faculty?.assignments || [])
+      .filter(item => String(item.status || 'active').toLowerCase() === 'active' && String(item.sectionId) === String(sectionId))
+      .map(item => String(item.subjectId)));
+    return subjects.filter(subject => assignedIds.has(String(subject.id)));
+  }
+  return subjects;
+}
+
+function hasPrerequisiteCycle(subjectId, prerequisiteIds) {
+  const graph = new Map(appState.subjects.map(subject => [
+    subject.id,
+    subject.id === subjectId ? prerequisiteIds : (subject.prerequisites || [])
+  ]));
+  if (!graph.has(subjectId)) graph.set(subjectId, prerequisiteIds);
+  const visiting = new Set();
+  const visited = new Set();
+  function visit(id) {
+    if (visiting.has(id)) return true;
+    if (visited.has(id)) return false;
+    visiting.add(id);
+    for (const next of graph.get(id) || []) if (visit(next)) return true;
+    visiting.delete(id);
+    visited.add(id);
+    return false;
+  }
+  return [...graph.keys()].some(visit);
 }
 
 function generateSubjectsSeed() {
@@ -149,9 +333,7 @@ function generateCleanStateData() {
     courses: [...COURSES],
     sections: [...SECTIONS],
     classwork: {},
-    teachers: [
-      { username: 'markanthonymadalipay', password: 'madd79', name: 'Prof. Mark Anthony Madalipay', email: 'mark.madalipay@ua.edu.ph' }
-    ],
+    teachers: [],
     students: [],
     grades: {},
     log: []
@@ -167,6 +349,7 @@ function loadState() {
     if (raw) {
       const parsed = JSON.parse(raw);
       if (parsed && parsed.students && parsed.subjects && parsed.grades) {
+        sanitizeSensitiveState(parsed);
         if (!parsed.courses) parsed.courses = [...COURSES];
         if (!parsed.sections) parsed.sections = [...SECTIONS];
         if (!parsed.settings) parsed.settings = generateCleanStateData().settings;
@@ -175,10 +358,7 @@ function loadState() {
           parsed.settings.weights = { quiz: 30, activity: 30, exam: 30, attendance: 10 };
         }
         if (!parsed.classwork) parsed.classwork = {};
-        if (!parsed.teachers || !parsed.teachers.length) parsed.teachers = generateCleanStateData().teachers;
-        parsed.students.forEach(st => {
-          if (!st.password) st.password = String(100000 + Math.floor(Math.random() * 900000));
-        });
+        if (!parsed.teachers || !parsed.teachers.length) parsed.teachers = [];
         try { localStorage.setItem(STORAGE_KEY, JSON.stringify(parsed)); } catch (e) {}
         return parsed;
       }
@@ -189,31 +369,106 @@ function loadState() {
   return generateCleanStateData();
 }
 
-function saveState() {
+function sanitizeSensitiveState(state) {
+  if (Array.isArray(state?.students)) {
+    state.students.forEach(student => {
+      delete student.password;
+      delete student.pass;
+      if (student.parent && typeof student.parent === 'object') delete student.parent.pin;
+    });
+  }
+  if (Array.isArray(state?.teachers)) {
+    state.teachers.forEach(teacher => {
+      delete teacher.password;
+      delete teacher.pass;
+    });
+  }
+}
+
+function saveState(syncRemote = true) {
+  sanitizeSensitiveState(appState);
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
   } catch (e) {
     console.error('Storage write error:', e);
   }
+  if (syncRemote) scheduleSupabaseSync();
+}
+
+let supabaseSyncTimer = null;
+function scheduleSupabaseSync() {
+  if (!getAuthSession()?.accessToken) return;
+  if (supabaseSyncTimer) clearTimeout(supabaseSyncTimer);
+  supabaseSyncTimer = setTimeout(syncAppStateToSupabase, 250);
+}
+
+async function syncAppStateToSupabase() {
+  const session = getAuthSession();
+  if (!session?.accessToken || !authUser || authUser.role === 'student') return;
+  const tables = {
+    // The live settings.id is an integer identity column. Use a sentinel only
+    // until the server returns the generated/existing integer row ID.
+    settings: [{ id: settingsRecordId ?? 'default', data: appState.settings }],
+    subjects: (appState.subjects || []).map(row => ({ id: row.id, data: row })),
+    courses: (appState.courses || []).map(row => ({ id: row.code || row.id, data: row })),
+    sections: (appState.sections || []).map(row => ({ id: row.id, data: row })),
+    classwork: Object.entries(appState.classwork || {}).map(([id, data]) => ({ id, data })),
+    teachers: (appState.teachers || []).map(row => ({ id: row.username || row.id, data: row })),
+    students: (appState.students || []).map(row => ({ id: row.id, data: row })),
+    grades: Object.entries(appState.grades || {}).map(([id, data]) => ({ id, data })),
+    log: (appState.log || []).map((row, index) => ({ id: row.id || String(index), data: row }))
+  };
+  if (authUser.role === 'teacher') {
+    // Keep the client sync set aligned with the server's administrator-only
+    // configuration and audit-log permissions.
+    for (const tableName of ['settings', 'subjects', 'courses', 'sections', 'teachers', 'students', 'log']) {
+      delete tables[tableName];
+    }
+  }
+  try {
+    for (const [tableName, rows] of Object.entries(tables)) {
+      for (const row of rows) {
+        const saved = await syncTableToSupabase(tableName, String(row.id), row.data);
+        if (tableName === 'settings' && saved?.id !== undefined) {
+          settingsRecordId = saved.id;
+        }
+      }
+    }
+  } catch (error) {
+    showToast(error.message || 'Changes could not be saved to the database.', 'error');
+  }
 }
 
 function loadAuth() {
   try {
-    const raw = localStorage.getItem(AUTH_KEY);
+    const raw = sessionStorage.getItem(AUTH_KEY);
     if (raw) return JSON.parse(raw);
   } catch(e) {}
   return null;
 }
 
-function setAuth(user) {
+function getAuthSession() {
+  try {
+    const raw = sessionStorage.getItem(AUTH_SESSION_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch (error) {
+    return null;
+  }
+}
+
+function setAuth(user, session) {
   authUser = user;
   if (user) {
     sessionStorage.setItem(AUTH_KEY, JSON.stringify(user));
     if (user.studentId) {
       sessionStorage.setItem('studentId', user.studentId);
     }
+    if (session?.accessToken) {
+      sessionStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(session));
+    }
   } else {
     sessionStorage.removeItem(AUTH_KEY);
+    sessionStorage.removeItem(AUTH_SESSION_KEY);
     sessionStorage.removeItem('studentId');
   }
   renderApp();
@@ -271,7 +526,7 @@ const ATT_STATUS = {
 };
 
 function isTeacherSession() {
-  return !!(authUser && authUser.role === 'teacher');
+  return !!(authUser && ['teacher', 'administrator'].includes(authUser.role));
 }
 
 function getWeights() {
@@ -376,7 +631,7 @@ function syncClass(section, subjectId, termKey) {
 
 function recomputeAllTermGrades() {
   appState.students.forEach(st => {
-    appState.subjects.filter(sub => sub.course === st.course).forEach(sub => {
+    getStudentSubjects(st).forEach(sub => {
       TERMS.forEach(t => syncTermGrade(st, sub.id, t.key));
     });
   });
@@ -416,7 +671,7 @@ function calculateSubjectGrade(gradeRecord) {
 }
 
 function getStudentSummary(student) {
-  const studentSubjects = appState.subjects.filter(s => s.course === student.course);
+  const studentSubjects = getStudentSubjects(student);
   const rows = studentSubjects.map(sub => {
     const g = (appState.grades[student.id] || {})[sub.id] || null;
     return { sub, g, calc: calculateSubjectGrade(g) };
@@ -501,47 +756,92 @@ function readCSVFile(event, cb) {
 }
 
 /* ---------- STUDENTS CSV (roster only: no grades) ---------- */
-const ROSTER_HEAD = ['School ID', 'Student Name', 'Course', 'Section', 'Student Email', 'Guardian Name', 'Guardian Email', 'Guardian PIN', 'Student Password'];
+const ROSTER_HEAD = ['School ID', 'Student Name', 'Course', 'Section', 'Student Email', 'Guardian Name', 'Guardian Email'];
 
 function downloadRosterTemplate(sectionId) {
   const c = sectionCourse(sectionId);
   saveCSV(`${sectionId}_Students_Template.csv`, [ROSTER_HEAD,
-    ['2026000101', 'Maria Clarissa Santos', c, sectionId, 'maria.santos@student.ua.edu.ph', 'Juan Santos', 'parent.santos@example.com', '123456', '482915'],
-    ['2026000102', 'Juan Miguel Dela Cruz', c, sectionId, 'juan.delacruz@student.ua.edu.ph', 'Maria Dela Cruz', 'parent.delacruz@example.com', '654321', '736204']]);
+    ['2026000101', 'Maria Clarissa Santos', c, sectionId, 'maria.santos@student.ua.edu.ph', 'Juan Santos', 'parent.santos@example.com'],
+    ['2026000102', 'Juan Miguel Dela Cruz', c, sectionId, 'juan.delacruz@student.ua.edu.ph', 'Maria Dela Cruz', 'parent.delacruz@example.com']]);
   showToast('Students template downloaded.', 'success');
 }
 
 function exportRosterCSV(sectionId) {
   const list = appState.students.filter(s => s.section === sectionId);
   if (!list.length) return showToast(`No students enrolled in ${sectionId} to export.`, 'error');
-  saveCSV(`${sectionId}_Students.csv`, [ROSTER_HEAD, ...list.map(s => { const p = s.parent || {}; return [s.id, s.name, s.course, s.section, s.email, p.name, p.email, p.pin, s.password]; })]);
+  saveCSV(`${sectionId}_Students.csv`, [ROSTER_HEAD, ...list.map(s => { const p = s.parent || {}; return [s.id, s.name, s.course, s.section, s.email, p.name, p.email]; })]);
   showToast(`Exported ${sectionId}_Students.csv`, 'success');
 }
 
 function importRosterCSV(event, sectionId) {
-  readCSVFile(event, rows => {
+  readCSVFile(event, async rows => {
     const H = rows[0].map(h => h.trim().toLowerCase());
     let added = 0, updated = 0;
-    rows.slice(1).forEach(c => {
+    const temporaryCredentials = [];
+    for (const c of rows.slice(1)) {
       const get = n => { const i = H.indexOf(n); return i < 0 ? '' : (c[i] || '').trim(); };
       const id = get('school id'), name = get('student name');
-      if (!id || !name) return;
+      if (!/^\d{10}$/.test(id) || !name) continue;
+      const email = get('student email');
+      if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) continue;
       const sec = get('section') || sectionId, course = get('course') || sectionCourse(sec);
       let st = appState.students.find(s => s.id === id);
       if (!st) {
-        st = { id, name, course, section: sec, email: get('student email'), password: get('student password') || rndCode(),
-          parent: { name: get('guardian name') || 'Guardian', email: get('guardian email'), pin: get('guardian pin') || rndCode() } };
-        appState.students.push(st); added++;
+        st = { id, name, course, section: sec, email,
+          parent: { name: get('guardian name') || 'Guardian', email: get('guardian email') } };
+        try {
+          const result = await saveStudentToSupabase(st, true);
+          Object.assign(st, result?.student || {});
+          appState.students.push(st);
+          if (!appState.grades[id]) appState.grades[id] = {};
+          added++;
+          if (result?.temporaryPassword) temporaryCredentials.push(`${id}: ${result.temporaryPassword}`);
+        } catch (error) {
+          showToast(error.message || `Could not enroll student ${id}.`, 'error');
+        }
       } else {
         const o = st.parent || {};
-        Object.assign(st, { name, course, section: sec, email: get('student email') || st.email });
-        if (get('student password')) st.password = get('student password');
-        st.parent = { name: get('guardian name') || o.name || 'Guardian', email: get('guardian email') || o.email || '', pin: get('guardian pin') || o.pin || rndCode() };
-        updated++;
+        const priorCourse = st.course, priorSection = st.section;
+        const targetSection = appState.sections.find(section => section.id === sec);
+        const targetCourse = appState.courses.find(item => item.code === course);
+        if (!targetSection || targetSection.course !== course || targetSection.status === 'inactive' || targetCourse?.status === 'inactive' || !targetSection.year || !targetSection.academicYear || !targetSection.semester) {
+          showToast(`Could not update student ${id}: choose an active section belonging to the selected course.`, 'error');
+          continue;
+        }
+        const oldSection = appState.sections.find(section => section.id === priorSection);
+        if (oldSection && (oldSection.course !== targetSection.course || oldSection.year !== targetSection.year || oldSection.academicYear !== targetSection.academicYear || oldSection.semester !== targetSection.semester)) {
+          showToast(`Could not update student ${id}: section transfers must stay within the same course, year, academic year, and semester to preserve grade history.`, 'error');
+          continue;
+        }
+        const transferHistory = Array.isArray(st.enrollmentHistory) ? [...st.enrollmentHistory] : [];
+        if (priorSection !== sec || priorCourse !== course) {
+          const currentCount = appState.students.filter(item => item.section === sec && item.id !== id).length;
+          if (Number(targetSection.capacity) > 0 && currentCount >= Number(targetSection.capacity)) {
+            showToast(`Could not update student ${id}: ${targetSection.name || sec} has reached capacity.`, 'error');
+            continue;
+          }
+          transferHistory.push({ course: priorCourse, section: priorSection, yearLevel: st.yearLevel || '', academicYear: st.academicYear || '', semester: st.semester || '', status: 'Transferred', transferredAt: new Date().toISOString() });
+        }
+        const updatedStudent = { ...st, name, course, section: sec, email: email || st.email,
+          parent: { name: get('guardian name') || o.name || 'Guardian', email: get('guardian email') || o.email || '' },
+          enrollmentHistory: transferHistory,
+          ...(targetSection.year ? { yearLevel: targetSection.year } : {}),
+          ...(targetSection.academicYear ? { academicYear: targetSection.academicYear } : {}),
+          ...(targetSection.semester ? { semester: targetSection.semester } : {}) };
+        try {
+          await saveStudentToSupabase(updatedStudent);
+          Object.assign(st, updatedStudent);
+          updated++;
+        } catch (error) {
+          showToast(error.message || `Could not update student ${id}.`, 'error');
+        }
       }
       if (!appState.grades[id]) appState.grades[id] = {};
-    });
-    saveState(); renderApp();
+    }
+    saveState(false); renderApp();
+    if (temporaryCredentials.length) {
+      window.prompt('Copy these one-time student passwords through an approved secure channel:', temporaryCredentials.join('\n'));
+    }
     showToast(`Students imported: ${added} new, ${updated} updated.`, 'success');
   });
 }
@@ -625,6 +925,11 @@ const uiState = {
   studentSubject: '',
   studentsSectionFilter: 'BSIT-1A',
   studentsSearch: '',
+  studentRosterFilters: { course: 'all', year: 'all', academicYear: 'all', semester: 'all' },
+  curriculumFilters: { course: 'all', yearLevel: 'all', semester: 'all', status: 'all', search: '' },
+  courseFilters: { status: 'all', department: 'all', search: '' },
+  sectionFilters: { course: 'all', year: 'all', academicYear: 'all', semester: 'all', status: 'all', search: '' },
+  facultyFilters: { department: 'all', status: 'all', search: '' },
   teacherPasswordVisible: false,
   darkMode: localStorage.getItem('gradeflow_theme') === 'dark' || (!('gradeflow_theme' in localStorage) && window.matchMedia('(prefers-color-scheme: dark)').matches)
 };
@@ -664,7 +969,7 @@ function showToast(message, type = 'info') {
 }
 
 function getUASealSVG(extraCls = "w-10 h-10") {
-  return `<img src="https://thumb.wikimedia.org/wikipedia/commons/thumb/1/11/Ua-logo.png/250px-Ua-logo.png" alt="University of the Assumption Logo" class="${extraCls} object-contain" onerror="this.onerror=null; this.src='https://placehold.co/100x100/002B66/FFFFFF?text=UA';" />`;
+  return `<img src="/assets/ua-logo.png" alt="University of the Assumption seal" class="${extraCls} object-contain" />`;
 }
 
 function formatGradeEq(val) {
@@ -819,79 +1124,52 @@ function handleTeacherLogin(e) {
   e.preventDefault();
   const username = document.getElementById('tLoginUser').value.trim().toLowerCase();
   const pass = document.getElementById('tLoginPass').value;
-
-  // Ensure appState.teachers exists and handle both array or object dictionary formats
-  let teachersList = [];
-  if (Array.isArray(appState.teachers)) {
-    teachersList = appState.teachers;
-  } else if (appState.teachers && typeof appState.teachers === 'object') {
-    teachersList = Object.values(appState.teachers);
-  }
-
-  const t = teachersList.find(x => {
-    const teacherData = x.data || x;
-    return (teacherData.username || '').toLowerCase() === username && teacherData.password === pass;
-  });
-
-  if (t) {
-    const teacherData = t.data || t;
-    setAuth({ role: 'teacher', username: teacherData.username, name: teacherData.name, email: teacherData.email || '' });
-    showToast(`Welcome back, ${teacherData.name}!`, 'success');
-  } else {
-    showToast('Invalid faculty username or password.', 'error');
-  }
+  loginWithBackend(username, pass);
 }
 
 function handleStudentLogin(e) {
   e.preventDefault();
   const number = document.getElementById('sLoginNumber').value.trim();
-  const pass = document.getElementById('sLoginPass').value.trim();
+  const pass = document.getElementById('sLoginPass').value;
+  loginWithBackend(number, pass);
+}
 
-  console.log("--- LOGIN DEBUG ---");
-  console.log("Entered Student ID:", number);
-  console.log("Entered Password:", pass);
-  console.log("appState.students:", appState?.students);
-
-  let studentObj = null;
-  if (appState?.students) {
-    if (appState.students[number]) {
-      const raw = appState.students[number];
-      studentObj = raw.data || raw;
-    } else {
-      const list = Array.isArray(appState.students) ? appState.students : Object.values(appState.students);
-      const found = list.find(s => {
-        const sObj = s.data || s;
-        const sId = String(sObj.id || sObj.studentNumber || s.id || '').trim();
-        return sId === number;
-      });
-      if (found) {
-        studentObj = found.data || found;
-      }
-    }
-  }
-
-  console.log("Resolved studentObj:", studentObj);
-  const storedPassword = String(studentObj?.password || studentObj?.pass || '').trim();
-  console.log("Stored Password in DB:", storedPassword);
-
-  if (studentObj && storedPassword === pass) {
-    console.log("✅ Login successful!");
-    setAuth({ 
-      role: 'student', 
-      studentId: number, 
-      name: studentObj.name || studentObj.fullName || 'Student' 
+async function loginWithBackend(identifier, password) {
+  try {
+    const response = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier, password })
     });
-    showToast(`Signed in as ${studentObj.name || 'Student'}`, 'success');
-  } else {
-    console.error("❌ Login failed: password mismatch or student not found.");
-    showToast('Invalid student number or password.', 'error');
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.error || 'Invalid account credentials.');
+    setAuth(result.user, {
+      accessToken: result.access_token,
+      expiresAt: result.expires_at
+    });
+    await initializeAppFromSupabase();
+    showToast(`Welcome back, ${result.user.name}!`, 'success');
+  } catch (error) {
+    showToast(error.message || 'Unable to sign in.', 'error');
   }
+}
+
+async function handleLogout() {
+  const session = getAuthSession();
+  if (session?.accessToken) {
+    await fetch('/api/auth/logout', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${session.accessToken}` }
+    }).catch(() => {});
+  }
+  setAuth(null);
+  showToast('You have been signed out.', 'success');
 }
 /* ==========================================================================
    6. MAIN NAVIGATION & LAYOUT (WITH ANIMATED MOBILE DRAWER)
    ========================================================================== */
 function renderMainLayout() {
-  const isTeacher = authUser.role === 'teacher';
+  const isTeacher = ['teacher', 'administrator'].includes(authUser.role);
   const student = !isTeacher ? appState.students.find(s => s.id === authUser.studentId) : null;
 
   const navItems = isTeacher ? [
@@ -900,6 +1178,7 @@ function renderMainLayout() {
     { id: 'students', label: 'Student Records', icon: '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z"/>' },
     { id: 'subjects', label: 'Curriculum Subjects', icon: '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253"/>' },
     { id: 'courses', label: 'Courses & Sections', icon: '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10"/>' },
+    { id: 'faculty', label: 'Faculty Management', icon: '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 20h5v-2a4 4 0 00-5.2-3.82M17 20H7m10 0v-2c0-.7-.12-1.37-.34-2M7 20H2v-2a4 4 0 015.2-3.82M7 20v-2c0-.7.12-1.37.34-2m0 0a5 5 0 019.32 0M15 7a3 3 0 11-6 0 3 3 0 016 0zm6 2a2 2 0 11-4 0 2 2 0 014 0zM7 9a2 2 0 11-4 0 2 2 0 014 0z"/>' },
     { id: 'log', label: 'Dispatch Log', icon: '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/>' },
     { id: 'settings', label: 'Portal Settings', icon: '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"/><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/>' }
   ] : [
@@ -936,7 +1215,7 @@ function renderMainLayout() {
           </div>
 
           <nav class="space-y-1">
-            ${navItems.map(item => `
+            ${navItems.filter(item => authUser.role === 'administrator' || !['subjects', 'courses', 'faculty', 'settings', 'log'].includes(item.id)).map(item => `
               <button type="button" onclick="switchPage('${item.id}'); if(window.innerWidth < 768) toggleMobileMenu();" 
                 class="w-full flex items-center gap-3 px-3 py-2.5 rounded-xl font-semibold text-xs transition-all ${uiState.activePage === item.id ? 'bg-brand-500 text-white shadow-md shadow-brand-500/20' : 'text-slate-600 dark:text-slate-400 hover:bg-slate-200/60 dark:hover:bg-slate-800'}">
                 <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">${item.icon}</svg>
@@ -969,7 +1248,7 @@ function renderMainLayout() {
             </div>
           </div>
 
-          <button type="button" onclick="setAuth(null)" class="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:bg-rose-50 dark:hover:bg-rose-950 hover:text-rose-600 dark:hover:text-rose-400 text-xs font-bold transition-all">
+          <button type="button" onclick="handleLogout()" class="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-400 hover:bg-rose-50 dark:hover:bg-rose-950 hover:text-rose-600 dark:hover:text-rose-400 text-xs font-bold transition-all">
             <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1"/></svg>
             <span>Log Out</span>
           </button>
@@ -984,6 +1263,10 @@ function renderMainLayout() {
 }
 
 function switchPage(pageId) {
+  if (authUser?.role !== 'administrator' && ['subjects', 'courses', 'faculty', 'settings', 'log'].includes(pageId)) {
+    showToast('This page is reserved for administrators.', 'error');
+    return;
+  }
   uiState.activePage = pageId;
   renderApp();
 }
@@ -1005,6 +1288,9 @@ function renderActivePage() {
   if (authUser.role === 'student') {
     return renderStudentDashboard();
   }
+  if (authUser.role !== 'administrator' && ['subjects', 'courses', 'faculty', 'settings', 'log'].includes(uiState.activePage)) {
+    uiState.activePage = 'dashboard';
+  }
 
   switch (uiState.activePage) {
     case 'dashboard': return renderTeacherDashboard();
@@ -1012,6 +1298,7 @@ function renderActivePage() {
     case 'students': return renderStudentsPage();
     case 'subjects': return renderSubjectsPage();
     case 'courses': return renderCoursesSectionsPage();
+    case 'faculty': return renderTeachersPage();
     case 'log': return renderLogPage();
     case 'settings': return renderSettingsPage();
     default: return renderTeacherDashboard();
@@ -1022,6 +1309,14 @@ function renderActivePage() {
    7. TEACHER DASHBOARD VIEW
    ========================================================================== */
 function renderTeacherDashboard() {
+  const faculty = authUser?.role === 'teacher'
+    ? (appState.teachers || []).find(item => (item.username || item.id) === authUser.username)
+    : null;
+  const activeAssignments = (faculty?.assignments || []).filter(item => String(item.status || 'active').toLowerCase() === 'active');
+  const assignedSectionLabels = [...new Set(activeAssignments.map(item => {
+    const section = appState.sections.find(value => value.id === item.sectionId);
+    return section ? `${section.name || section.id} · ${section.academicYear || ''} · ${section.semester || ''}` : '';
+  }).filter(Boolean))];
   const studs = appState.students.filter(s => 
     (uiState.dashFilter.course === 'all' || s.course === uiState.dashFilter.course) &&
     (uiState.dashFilter.section === 'all' || s.section === uiState.dashFilter.section)
@@ -1047,8 +1342,9 @@ function renderTeacherDashboard() {
     <div class="space-y-6">
       <div class="flex flex-col md:flex-row items-start md:items-center justify-between gap-4 glass-panel p-6 rounded-2xl">
         <div>
-          <h1 class="text-xl font-black text-slate-800 dark:text-slate-100">Teacher Dashboard</h1>
-          <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">Overview of class performance, pass rates, and student standings.</p>
+          <h1 class="text-xl font-black text-slate-800 dark:text-slate-100">${faculty ? `Welcome, ${escapeHtml(faculty.firstName || faculty.name || authUser.name)}` : 'Teacher Dashboard'}</h1>
+          <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">${faculty ? `${escapeHtml(faculty.employeeId || 'Employee ID not set')} · ${escapeHtml(faculty.department || 'Department not set')} · ${activeAssignments.length} active teaching assignment${activeAssignments.length === 1 ? '' : 's'}` : 'Overview of class performance, pass rates, and student standings.'}</p>
+          ${faculty ? `<p class="text-[10px] text-slate-500 mt-1">Assigned classes: ${assignedSectionLabels.length ? assignedSectionLabels.map(escapeHtml).join(' · ') : 'No active assignments yet. Contact an administrator.'}</p>` : ''}
         </div>
         <div class="flex items-center gap-3 w-full md:w-auto">
           <select id="dashFilterCourse" onchange="updateDashFilterCourse(this.value)" class="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200">
@@ -1178,7 +1474,7 @@ function updateDashFilterSection(val) {
    8. GRADE ENTRY PAGE (PRELIM, MIDTERM, PRE-FINAL)
    ========================================================================== */
 function renderGradeEntryPage() {
-  const courseSubjects = appState.subjects.filter(s => s.course === uiState.entryFilter.course);
+  const courseSubjects = getSubjectsForSection(uiState.entryFilter.course, uiState.entryFilter.section);
   const activeSub = courseSubjects.find(s => s.id === uiState.entryFilter.subject) || courseSubjects[0];
   const term = uiState.entryFilter.term || 'p';
   const view = uiState.entryFilter.view || 'summary';
@@ -1518,7 +1814,7 @@ function updateEntryCourse(val) {
   uiState.entryFilter.course = val;
   const firstSec = appState.sections.find(s => s.course === val);
   uiState.entryFilter.section = firstSec ? firstSec.id : '';
-  const firstSub = appState.subjects.find(s => s.course === val);
+  const firstSub = getSubjectsForSection(val, uiState.entryFilter.section)[0];
   uiState.entryFilter.subject = firstSub ? firstSub.id : '';
   renderApp();
 }
@@ -1742,8 +2038,29 @@ function markAllPresent(dateId) {
 /* ==========================================================================
    9. STUDENT RECORDS & CSV / MANUAL ENROLLMENT PAGE
    ========================================================================== */
+function updateStudentRosterFilter(key, value) {
+  uiState.studentRosterFilters[key] = value;
+  const filters = uiState.studentRosterFilters;
+  const choices = appState.sections.filter(section =>
+    (filters.course === 'all' || section.course === filters.course) &&
+    (filters.year === 'all' || section.year === filters.year) &&
+    (filters.academicYear === 'all' || section.academicYear === filters.academicYear) &&
+    (filters.semester === 'all' || section.semester === filters.semester)
+  );
+  uiState.studentsSectionFilter = choices[0]?.id || '';
+  renderApp();
+}
+
 function renderStudentsPage() {
-  const selectedSection = uiState.studentsSectionFilter || (appState.sections[0] ? appState.sections[0].id : 'BSIT-1A');
+  const rosterFilters = uiState.studentRosterFilters;
+  const rosterSections = appState.sections.filter(section =>
+    (rosterFilters.course === 'all' || section.course === rosterFilters.course) &&
+    (rosterFilters.year === 'all' || section.year === rosterFilters.year) &&
+    (rosterFilters.academicYear === 'all' || section.academicYear === rosterFilters.academicYear) &&
+    (rosterFilters.semester === 'all' || section.semester === rosterFilters.semester)
+  );
+  if (!rosterSections.some(section => section.id === uiState.studentsSectionFilter)) uiState.studentsSectionFilter = rosterSections[0]?.id || '';
+  const selectedSection = uiState.studentsSectionFilter;
   const sectionStudents = appState.students.filter(s => s.section === selectedSection && (
     !uiState.studentsSearch || 
     s.name.toLowerCase().includes(uiState.studentsSearch.toLowerCase()) || 
@@ -1752,6 +2069,11 @@ function renderStudentsPage() {
 
   const currentSecObj = appState.sections.find(s => s.id === selectedSection);
   const courseCode = currentSecObj ? currentSecObj.course : 'BSIT';
+  const selectedCourse = appState.courses.find(course => course.code === courseCode);
+  const currentSectionCount = appState.students.filter(student => student.section === selectedSection).length;
+  const sectionFull = Number(currentSecObj?.capacity) > 0 && currentSectionCount >= Number(currentSecObj.capacity);
+  const hasEnrollmentPeriod = Boolean(currentSecObj?.year && currentSecObj?.academicYear && currentSecObj?.semester);
+  const canEnrollHere = currentSecObj && currentSecObj.status !== 'inactive' && selectedCourse?.status !== 'inactive' && hasEnrollmentPeriod && !sectionFull;
 
   return `
     <div class="space-y-6">
@@ -1763,8 +2085,14 @@ function renderStudentsPage() {
           </div>
 
           <div class="flex flex-col gap-2 w-full md:w-auto md:items-end">
-            <select onchange="uiState.studentsSectionFilter = this.value; renderApp();" class="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200">
-              ${appState.sections.map(s => `<option value="${s.id}" ${selectedSection === s.id ? 'selected' : ''}>${s.id} (${s.year || ''})</option>`).join('')}
+            <div class="grid grid-cols-2 gap-2 w-full md:w-[32rem]">
+              <select aria-label="Filter student sections by course" onchange="updateStudentRosterFilter('course',this.value)" class="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs"><option value="all">All courses</option>${appState.courses.map(course=>`<option value="${escapeHtml(course.code)}" ${rosterFilters.course===course.code?'selected':''}>${escapeHtml(course.code)} · ${escapeHtml(course.name)}</option>`).join('')}</select>
+              <select aria-label="Filter student sections by year" onchange="updateStudentRosterFilter('year',this.value)" class="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs"><option value="all">All years</option>${[...new Set(appState.sections.map(section=>section.year).filter(Boolean))].map(year=>`<option value="${escapeHtml(year)}" ${rosterFilters.year===year?'selected':''}>${escapeHtml(year)}</option>`).join('')}</select>
+              <select aria-label="Filter student sections by academic year" onchange="updateStudentRosterFilter('academicYear',this.value)" class="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs"><option value="all">All academic years</option>${[...new Set(appState.sections.map(section=>section.academicYear).filter(Boolean))].map(year=>`<option value="${escapeHtml(year)}" ${rosterFilters.academicYear===year?'selected':''}>${escapeHtml(year)}</option>`).join('')}</select>
+              <select aria-label="Filter student sections by semester" onchange="updateStudentRosterFilter('semester',this.value)" class="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs"><option value="all">All semesters</option>${CURRICULUM_SEMESTERS.map(semester=>`<option value="${semester}" ${rosterFilters.semester===semester?'selected':''}>${semester}</option>`).join('')}</select>
+            </div>
+            <select aria-label="Choose section roster" onchange="uiState.studentsSectionFilter = this.value; renderApp();" class="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 w-full md:w-[32rem]">
+              ${rosterSections.map(s => `<option value="${escapeHtml(s.id)}" ${selectedSection === s.id ? 'selected' : ''}>${escapeHtml(s.name || s.id)} — ${escapeHtml(s.course)} · ${escapeHtml(s.year || '')} · ${escapeHtml(s.academicYear || 'year not set')} · ${escapeHtml(s.semester || 'semester not set')}${s.status === 'inactive' ? ' · Inactive (history)' : ''}</option>`).join('') || '<option value="">No sections match</option>'}
             </select>
             <div class="flex flex-wrap items-center gap-2">
               <span class="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 w-24">Students CSV</span>
@@ -1786,7 +2114,8 @@ function renderStudentsPage() {
       </div>
 
       <div class="glass-panel p-6 rounded-2xl space-y-4">
-        <h2 class="text-sm font-black text-slate-800 dark:text-slate-100 uppercase tracking-wider">Enroll New Individual Student in ${selectedSection}</h2>
+        <h2 class="text-sm font-black text-slate-800 dark:text-slate-100 uppercase tracking-wider">Enroll New Individual Student in ${escapeHtml(currentSecObj?.name || selectedSection)}</h2>
+        ${!canEnrollHere ? `<p class="text-xs text-rose-600">${!currentSecObj ? 'Create a section before enrolling students.' : sectionFull ? 'This section is at capacity.' : !hasEnrollmentPeriod ? 'Complete the section year, academic year, and semester before enrolling students.' : 'This section or its course is inactive and cannot accept new enrollments.'}</p>` : `<p class="text-xs text-slate-500">${escapeHtml(courseCode)} · ${escapeHtml(currentSecObj.year)} · ${escapeHtml(currentSecObj.academicYear)} · ${escapeHtml(currentSecObj.semester)} · ${currentSectionCount}${Number(currentSecObj.capacity) > 0 ? ` of ${Number(currentSecObj.capacity)} seats` : ' students'}</p>`}
         <form onsubmit="handleManualStudentAdd(event, '${selectedSection}', '${courseCode}')" class="space-y-4">
           <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div class="space-y-1">
@@ -1810,7 +2139,7 @@ function renderStudentsPage() {
             </div>
           </div>
           <div class="flex justify-end pt-2">
-            <button type="submit" class="px-5 py-2.5 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-bold text-xs shadow-md transition-all">
+            <button type="submit" ${canEnrollHere ? '' : 'disabled'} class="px-5 py-2.5 rounded-xl bg-brand-500 hover:bg-brand-600 disabled:opacity-50 text-white font-bold text-xs shadow-md transition-all">
               + Enroll Student
             </button>
           </div>
@@ -1836,8 +2165,6 @@ function renderStudentsPage() {
                   <th class="py-3 px-4">Course / Section</th>
                   <th class="py-3 px-4">Student Email</th>
                   <th class="py-3 px-4">Guardian / Parent</th>
-                  <th class="py-3 px-4">Student Password</th>
-                  <th class="py-3 px-4">Parent PIN</th>
                   <th class="py-3 px-4 text-right">Actions</th>
                 </tr>
               </thead>
@@ -1856,18 +2183,24 @@ function renderStudentsPage() {
                       <div class="font-semibold">${st.parent.name}</div>
                       <div class="text-[10px] text-slate-400">${st.parent.email}</div>
                     </td>
-                    <td class="py-3 px-4 font-mono font-bold text-emerald-600 dark:text-emerald-400">${st.password || '-'}</td>
-                    <td class="py-3 px-4 font-mono font-bold text-amber-600 dark:text-amber-400">${st.parent.pin}</td>
                     <td class="py-3 px-4 text-right space-x-2">
                       <button type="button" onclick="openTranscriptModal('${st.id}')" class="px-3 py-1.5 rounded-lg bg-brand-500/10 text-brand-600 dark:text-brand-400 hover:bg-brand-500 hover:text-white font-bold transition-all text-xs">
                         Transcript
                       </button>
-                      <button type="button" onclick="resetStudentPassword('${st.id}')" class="px-3 py-1.5 rounded-lg bg-emerald-500/10 text-emerald-600 hover:bg-emerald-500 hover:text-white font-bold transition-all text-xs">
-                        Set Password
-                      </button>
-                      <button type="button" onclick="deleteStudent('${st.id}')" class="px-2.5 py-1.5 rounded-lg bg-rose-500/10 text-rose-600 hover:bg-rose-500 hover:text-white font-bold transition-all text-xs">
-                        Delete
-                      </button>
+                      ${authUser.role === 'administrator' ? `
+                        <button type="button" onclick="openStudentTransfer('${encodeURIComponent(st.id)}')" class="px-3 py-1.5 rounded-lg bg-violet-500/10 text-violet-600 hover:bg-violet-500 hover:text-white font-bold transition-all text-xs">Transfer</button>
+                        <button type="button" onclick="openStudentSubjectEditor('${encodeURIComponent(st.id)}')" class="px-3 py-1.5 rounded-lg bg-brand-500/10 text-brand-600 dark:text-amber-400 hover:bg-brand-500 hover:text-white font-bold transition-all text-xs">
+                          Subjects
+                        </button>
+                        <button type="button" onclick="resetStudentPassword('${st.id}')" class="px-3 py-1.5 rounded-lg bg-emerald-500/10 text-emerald-600 hover:bg-emerald-500 hover:text-white font-bold transition-all text-xs">
+                          Password Reset
+                        </button>
+                      ` : ''}
+                      ${authUser.role === 'administrator' ? `
+                        <button type="button" onclick="deleteStudent('${st.id}')" class="px-2.5 py-1.5 rounded-lg bg-rose-500/10 text-rose-600 hover:bg-rose-500 hover:text-white font-bold transition-all text-xs">
+                          Delete Account
+                        </button>
+                      ` : ''}
                     </td>
                   </tr>
                 `).join('')}
@@ -1880,7 +2213,124 @@ function renderStudentsPage() {
   `;
 }
 
-function handleManualStudentAdd(e, sectionId, courseCode) {
+let subjectAssignmentStudentId = null;
+
+function openStudentTransfer(encodedStudentId) {
+  if (authUser?.role !== 'administrator') return showToast('Only administrators can transfer students between sections.', 'error');
+  const student = appState.students.find(item => String(item.id) === decodeURIComponent(encodedStudentId));
+  if (!student) return showToast('Student record not found.', 'error');
+  const currentSection = appState.sections.find(section => section.id === student.section);
+  const candidates = appState.sections.filter(section => {
+    const course = appState.courses.find(item => item.code === section.course);
+    const count = appState.students.filter(item => item.section === section.id && item.id !== student.id).length;
+    const sameOffering = currentSection && section.course === currentSection.course && section.year === currentSection.year && section.academicYear === currentSection.academicYear && section.semester === currentSection.semester;
+    return sameOffering && section.status !== 'inactive' && course?.status !== 'inactive' && section.year && section.academicYear && section.semester && (Number(section.capacity) <= 0 || count < Number(section.capacity));
+  });
+  if (!candidates.length) return showToast('There are no active sections with available capacity.', 'error');
+  const root = document.getElementById('modalRoot');
+  root.innerHTML = `<div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70"><section class="glass-panel w-full max-w-lg rounded-2xl p-5"><h2 class="text-lg font-black">Transfer Student</h2><p class="text-xs text-slate-500 mt-1">${escapeHtml(student.name)} · current section ${escapeHtml(student.section)}. Grade records remain unchanged.</p><form onsubmit="saveStudentTransfer(event,'${encodeURIComponent(student.id)}')" class="mt-4 space-y-4"><label class="block text-xs font-bold">Destination section<select id="studentTransferTarget" required class="mt-1 w-full px-3 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs">${candidates.map(section=>`<option value="${escapeHtml(section.id)}" ${section.id === student.section ? 'selected' : ''}>${escapeHtml(section.name || section.id)} · ${escapeHtml(section.course)} · ${escapeHtml(section.year)} · ${escapeHtml(section.academicYear || '')} · ${escapeHtml(section.semester || '')}</option>`).join('')}</select></label><div class="flex justify-end gap-2"><button type="button" onclick="closeStudentSubjectEditor()" class="px-4 py-2 rounded-xl border text-xs font-bold">Cancel</button><button class="px-4 py-2 rounded-xl bg-brand-500 text-white text-xs font-bold">Transfer</button></div></form></section></div>`;
+}
+
+async function saveStudentTransfer(event, encodedStudentId) {
+  event.preventDefault();
+  if (authUser?.role !== 'administrator') return;
+  const studentId = decodeURIComponent(encodedStudentId);
+  const student = appState.students.find(item => String(item.id) === studentId);
+  const targetId = document.getElementById('studentTransferTarget').value;
+  const target = appState.sections.find(item => item.id === targetId);
+  if (!student || !target) return showToast('Student or destination section was not found.', 'error');
+  if (student.section === target.id) return showToast('The student is already assigned to that section.', 'info');
+  const course = appState.courses.find(item => item.code === target.course);
+  if (target.status === 'inactive' || course?.status === 'inactive') return showToast('Choose an active section in an active course.', 'error');
+  const count = appState.students.filter(item => item.section === target.id && String(item.id) !== studentId).length;
+  if (Number(target.capacity) > 0 && count >= Number(target.capacity)) return showToast('The selected section has reached capacity.', 'error');
+  const now = new Date().toISOString();
+  const updated = { ...student, course: target.course, section: target.id, yearLevel: target.year, academicYear: target.academicYear || '', semester: target.semester || '', enrollmentStatus: 'Enrolled', enrollmentHistory: [...(student.enrollmentHistory || []), { course: student.course, section: student.section, yearLevel: student.yearLevel || '', academicYear: student.academicYear || '', semester: student.semester || '', status: 'Transferred', transferredAt: now }] };
+  try {
+    await syncTableToSupabase('students', studentId, updated);
+    Object.assign(student, updated);
+    saveState(false); closeCourseSectionModal(); renderApp();
+    showToast(`Student transferred to ${target.name || target.id}. Grade history was preserved.`, 'success');
+  } catch (error) { showToast(error.message || 'Student transfer could not be saved.', 'error'); }
+}
+
+function openStudentSubjectEditor(encodedStudentId) {
+  if (authUser?.role !== 'administrator') return showToast('Only administrators can adjust student subjects.', 'error');
+  const studentId = decodeURIComponent(encodedStudentId);
+  const student = appState.students.find(item => String(item.id) === studentId);
+  if (!student) return showToast('Student record not found.', 'error');
+  subjectAssignmentStudentId = studentId;
+  const subjects = appState.subjects.filter(subject => subject.course === student.course);
+  const existingAssignments = Array.isArray(student.subjectEnrollments)
+    ? student.subjectEnrollments
+    : getStudentSubjects(student).map(subject => ({ subjectId: subject.id, status: 'Enrolled', source: 'Legacy' }));
+  const enrolledIds = new Set(existingAssignments
+    .filter(item => ['enrolled', 'completed'].includes(String(item.status || 'enrolled').toLowerCase()))
+    .map(item => String(item.subjectId)));
+  const root = document.getElementById('modalRoot');
+  root.innerHTML = `
+    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm overflow-y-auto">
+      <section class="glass-panel w-full max-w-2xl rounded-3xl shadow-2xl overflow-hidden">
+        <header class="flex items-center justify-between p-5 border-b border-slate-200 dark:border-slate-800"><div><h2 class="text-lg font-black text-slate-900 dark:text-white">Student Subject Enrollment</h2><p class="text-xs text-slate-500 mt-1">${escapeHtml(student.name)} • ${escapeHtml(student.course)} • ${escapeHtml(student.yearLevel || appState.sections.find(section => section.id === student.section)?.year || 'Year not set')}</p></div><button type="button" onclick="closeStudentSubjectEditor()" class="p-2 rounded-xl hover:bg-slate-200 dark:hover:bg-slate-800">✕</button></header>
+        <form onsubmit="saveStudentSubjectAssignments(event)" class="p-5 space-y-4">
+          <p class="text-xs text-slate-500">Adjust this student’s subject enrollments without changing the official curriculum. Removed subjects are marked dropped; existing grades are retained.</p>
+          <div class="max-h-[55vh] overflow-y-auto divide-y divide-slate-200 dark:divide-slate-800 border-y border-slate-200 dark:border-slate-800">
+            ${subjects.length ? subjects.map(subject => `<label class="flex items-start gap-3 p-3 hover:bg-slate-50 dark:hover:bg-slate-900/50"><input type="checkbox" name="studentSubject" value="${escapeHtml(subject.id)}" ${enrolledIds.has(String(subject.id)) ? 'checked' : ''} class="mt-1 accent-amber-500" /><span class="flex-1"><span class="font-mono font-bold text-brand-600 dark:text-amber-400">${escapeHtml(subject.code)}</span><span class="ml-2 text-slate-700 dark:text-slate-200">${escapeHtml(subject.title)}</span><span class="block text-[10px] text-slate-500 mt-1">${escapeHtml(subject.yearLevel || 'Unassigned year')} · ${escapeHtml(subject.semester || 'Unassigned semester')} · ${escapeHtml(subject.units)} units${subject.status === 'inactive' ? ' · Inactive (historical/manual only)' : ''}</span></span></label>`).join('') : `<p class="p-6 text-center text-sm text-slate-500">No curriculum subjects exist for this program yet.</p>`}
+          </div>
+          <div class="flex justify-end gap-2"><button type="button" onclick="closeStudentSubjectEditor()" class="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-bold">Cancel</button><button type="submit" class="px-5 py-2 rounded-xl bg-brand-500 hover:bg-brand-600 text-white text-xs font-bold">Save Student Subjects</button></div>
+        </form>
+      </section>
+    </div>`;
+}
+
+function closeStudentSubjectEditor() {
+  subjectAssignmentStudentId = null;
+  const root = document.getElementById('modalRoot');
+  if (root) root.innerHTML = '';
+}
+
+async function saveStudentSubjectAssignments(event) {
+  event.preventDefault();
+  if (authUser?.role !== 'administrator' || !subjectAssignmentStudentId) return;
+  const student = appState.students.find(item => String(item.id) === subjectAssignmentStudentId);
+  if (!student) return showToast('Student record not found.', 'error');
+  const selected = new Set([...document.querySelectorAll('input[name="studentSubject"]:checked')].map(input => input.value));
+  const current = Array.isArray(student.subjectEnrollments)
+    ? student.subjectEnrollments
+    : getStudentSubjects(student).map(subject => ({ subjectId: subject.id, status: 'Enrolled', source: 'Legacy', createdAt: new Date().toISOString() }));
+  const records = new Map(current.map(item => [String(item.subjectId), { ...item }]));
+  for (const item of records.values()) {
+    if (selected.has(String(item.subjectId))) {
+      if (String(item.status).toLowerCase() !== 'completed') item.status = 'Enrolled';
+    } else if (String(item.status).toLowerCase() !== 'completed') {
+      item.status = 'Dropped';
+    }
+  }
+  for (const subjectId of selected) {
+    if (!records.has(subjectId)) records.set(subjectId, {
+      subjectId,
+      status: 'Enrolled',
+      source: 'Manual',
+      yearLevel: student.yearLevel || appState.sections.find(section => section.id === student.section)?.year || '',
+      semester: getCurrentCurriculumSemester(),
+      academicTerm: appState.settings?.term || '',
+      createdAt: new Date().toISOString()
+    });
+  }
+  const updated = { ...student, subjectEnrollments: [...records.values()] };
+  try {
+    await syncTableToSupabase('students', String(student.id), updated);
+    Object.assign(student, updated);
+    saveState(false);
+    closeStudentSubjectEditor();
+    renderApp();
+    showToast('Student subject enrollments saved. Existing grade records were preserved.', 'success');
+  } catch (error) {
+    showToast(error.message || 'Student subjects could not be saved.', 'error');
+  }
+}
+
+async function handleManualStudentAdd(e, sectionId, courseCode) {
   e.preventDefault();
   const id = document.getElementById('mStudentId').value.trim();
   const name = document.getElementById('mStudentName').value.trim();
@@ -1897,272 +2347,544 @@ function handleManualStudentAdd(e, sectionId, courseCode) {
     showToast('Student ID already exists in database.', 'error');
     return;
   }
+  if (email && appState.students.some(s => String(s.email || '').trim().toLowerCase() === email.toLowerCase())) {
+    showToast('Student email already exists in the database.', 'error');
+    return;
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    showToast('Enter a valid student email address.', 'error');
+    return;
+  }
 
-  const pin = String(100000 + Math.floor(Math.random() * 900000));
   const newStudent = {
     id,
     name,
     course: courseCode,
     section: sectionId,
     email,
-    password: String(100000 + Math.floor(Math.random() * 900000)),
-    parent: { name: pName, email: pEmail, pin }
+    parent: { name: pName, email: pEmail }
   };
 
   appState.students.push(newStudent);
   appState.grades[id] = {};
-  saveState();
-  renderApp();
-  showToast(`Successfully enrolled ${name} into ${sectionId}!`, 'success');
+  try {
+    const result = await saveStudentToSupabase(newStudent, true);
+    Object.assign(newStudent, result?.student || {});
+    saveState(false);
+    renderApp();
+    if (result?.temporaryPassword) {
+      window.prompt(
+        `Student account created. Copy this one-time password, then share it through an approved secure channel.\n${name} (${id})`,
+        result.temporaryPassword
+      );
+    }
+    showToast(`Successfully enrolled ${name} into ${sectionId}!`, 'success');
+  } catch (error) {
+    appState.students = appState.students.filter(s => s.id !== id);
+    delete appState.grades[id];
+    showToast(error.message || 'Enrollment failed. The unsaved student was not added.', 'error');
+  }
 }
 
-function resetStudentPassword(id) {
+async function resetStudentPassword(id) {
   const st = appState.students.find(s => s.id === id);
   if (!st) return;
-  const input = prompt(`Set a new password for ${st.name}.\nLeave blank to generate a random one.`, '');
-  if (input === null) return;
-  const pw = input.trim() || String(100000 + Math.floor(Math.random() * 900000));
-  st.password = pw;
-  saveState();
-  renderApp();
-  showToast(`New password for ${st.name}: ${pw}`, 'success');
+  if (authUser?.role !== 'administrator') {
+    showToast('Only administrators can send student password reset emails.', 'error');
+    return;
+  }
+  if (!confirm(`Send a password reset email to ${st.name} at ${st.email}?`)) return;
+
+  const session = getAuthSession();
+  if (!session?.accessToken) {
+    showToast('Please sign in again before requesting a password reset.', 'error');
+    return;
+  }
+
+  try {
+    const response = await fetch('/api/auth/request-password-reset', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session.accessToken}`
+      },
+      body: JSON.stringify({ studentId: String(id) })
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.error || 'Could not send the password reset email.');
+    showToast(`Password reset email sent to ${st.email}.`, 'success');
+  } catch (error) {
+    showToast(error.message || 'Could not send the password reset email.', 'error');
+  }
 }
 
-function deleteStudent(id) {
-  if (!confirm('Are you sure you want to delete this student and their grades?')) return;
+async function deleteStudent(id) {
+  if (!confirm(`Permanently delete ${id}, their grades, profile, and Supabase sign-in account? This cannot be undone.`)) return;
+
+  try {
+    const session = getAuthSession();
+    if (!session?.accessToken) throw new Error('Please sign in again before deleting student accounts.');
+    const response = await fetch('/api/auth/delete-student', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session.accessToken}`
+      },
+      body: JSON.stringify({ studentId: id })
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const error = new Error(result.error || `Student account deletion failed (${response.status}).`);
+      error.statusCode = response.status;
+      throw error;
+    }
+  } catch (error) {
+    showToast(error.message || 'The student account could not be deleted.', 'error');
+    return;
+  }
+
   appState.students = appState.students.filter(s => s.id !== id);
   delete appState.grades[id];
-  saveState();
+  // The remote student and grade rows were already deleted explicitly above.
+  // Persist the UI state locally without resyncing every table (which could
+  // reinsert unrelated rows or surface unrelated schema errors, such as log).
+  sanitizeSensitiveState(appState);
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
+  } catch (storageError) {
+    console.error('Storage write error:', storageError);
+  }
   renderApp();
-  showToast('Student record deleted.', 'success');
+  showToast('Student account, profile, student record, and grades deleted.', 'success');
 }
 
 /* ==========================================================================
    10. COURSES & SECTIONS MANAGEMENT PAGE
    ========================================================================== */
 function renderCoursesSectionsPage() {
-  return `
-    <div class="space-y-6">
-      <div class="glass-panel p-6 rounded-2xl space-y-4">
-        <div>
-          <h1 class="text-xl font-black text-slate-800 dark:text-slate-100">Courses & Sections Management</h1>
-          <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">Add new academic courses (e.g. BS in Nursing) and sections with year levels.</p>
-        </div>
-
-        <form onsubmit="handleAddCourse(event)" class="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2">
-          <div class="space-y-1">
-            <label class="text-xs font-bold text-slate-600 dark:text-slate-400">Course Code</label>
-            <input type="text" id="newCourseCode" required placeholder="BSN" class="w-full px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-400 uppercase font-mono" />
-          </div>
-          <div class="space-y-1">
-            <label class="text-xs font-bold text-slate-600 dark:text-slate-400">Course Full Name</label>
-            <input type="text" id="newCourseName" required placeholder="BS in Nursing" class="w-full px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-400" />
-          </div>
-          <div class="flex items-end">
-            <button type="submit" class="w-full py-2.5 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-bold text-xs shadow-md transition-all">
-              + Add Course
-            </button>
-          </div>
-        </form>
-      </div>
-
-      <div class="glass-panel p-6 rounded-2xl space-y-4">
-        <h2 class="text-sm font-black text-slate-800 dark:text-slate-100 uppercase tracking-wider">Add Section & Year Level</h2>
-        <form onsubmit="handleAddSection(event)" class="grid grid-cols-1 sm:grid-cols-3 gap-4">
-          <div class="space-y-1">
-            <label class="text-xs font-bold text-slate-600 dark:text-slate-400">Select Course</label>
-            <select id="newSecCourse" class="w-full px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-800 dark:text-slate-200">
-              ${appState.courses.map(c => `<option value="${c.code}">${c.code} - ${c.name}</option>`).join('')}
-            </select>
-          </div>
-          <div class="space-y-1">
-            <label class="text-xs font-bold text-slate-600 dark:text-slate-400">Section ID</label>
-            <input type="text" id="newSecId" required placeholder="BSN-3A" class="w-full px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-400 font-mono uppercase" />
-          </div>
-          <div class="space-y-1">
-            <label class="text-xs font-bold text-slate-600 dark:text-slate-400">Year Level</label>
-            <input type="text" id="newSecYear" required placeholder="3rd Year" class="w-full px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-400" />
-          </div>
-          <div class="sm:col-span-3 flex justify-end">
-            <button type="submit" class="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs shadow-md transition-all">
-              + Add Section
-            </button>
-          </div>
-        </form>
-      </div>
-
-      <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
-        <div class="glass-panel p-6 rounded-2xl space-y-4">
-          <h3 class="text-sm font-black text-slate-800 dark:text-slate-100 uppercase tracking-wider">Active Courses (${appState.courses.length})</h3>
-          <div class="space-y-2">
-            ${appState.courses.map(c => `
-              <div class="flex items-center justify-between p-3 rounded-xl bg-slate-100 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800">
-                <div>
-                  <span class="font-mono font-bold text-brand-600 dark:text-amber-400">${c.code}</span>
-                  <span class="text-xs text-slate-700 dark:text-slate-300 ml-2">${c.name}</span>
-                </div>
-              </div>
-            `).join('')}
-          </div>
-        </div>
-
-        <div class="glass-panel p-6 rounded-2xl space-y-4">
-          <h3 class="text-sm font-black text-slate-800 dark:text-slate-100 uppercase tracking-wider">Active Sections & Year Levels (${appState.sections.length})</h3>
-          <div class="space-y-2">
-            ${appState.sections.map(s => `
-              <div class="flex items-center justify-between p-3 rounded-xl bg-slate-100 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800">
-                <div>
-                  <span class="font-mono font-bold text-brand-600 dark:text-amber-400">${s.id}</span>
-                  <span class="text-xs text-slate-500 ml-2">(${s.year || 'General'})</span>
-                </div>
-                <button type="button" onclick="handleRemoveSection('${s.id}')" class="text-rose-500 hover:text-rose-700 text-xs font-bold">Delete</button>
-              </div>
-            `).join('')}
-          </div>
-        </div>
-      </div>
-    </div>
-  `;
+  if (authUser?.role !== 'administrator') return '<div class="glass-panel p-6 rounded-2xl">Only administrators can manage courses and sections.</div>';
+  const cf = uiState.courseFilters, sf = uiState.sectionFilters;
+  const activeCourses = appState.courses.filter(course => course.status !== 'inactive');
+  const activeSections = appState.sections.filter(section => section.status !== 'inactive');
+  const counts = { courses: appState.courses.length, activeCourses: activeCourses.length, sections: appState.sections.length, activeSections: activeSections.length };
+  const field = 'px-3 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs text-slate-800 dark:text-slate-100';
+  const option = (value, label, selected) => `<option value="${escapeHtml(value)}" ${selected ? 'selected' : ''}>${escapeHtml(label)}</option>`;
+  const filteredCourses = appState.courses.filter(course =>
+    (cf.status === 'all' || (course.status === 'inactive' ? 'inactive' : 'active') === cf.status) &&
+    (cf.department === 'all' || (course.department || 'Unassigned') === cf.department) &&
+    `${course.code} ${course.name} ${course.department || ''}`.toLowerCase().includes(cf.search.toLowerCase())
+  );
+  const filteredSections = appState.sections.filter(section =>
+    (sf.course === 'all' || section.course === sf.course) &&
+    (sf.year === 'all' || section.year === sf.year) &&
+    (sf.academicYear === 'all' || (section.academicYear || '') === sf.academicYear) &&
+    (sf.semester === 'all' || (section.semester || '') === sf.semester) &&
+    (sf.status === 'all' || (section.status === 'inactive' ? 'inactive' : 'active') === sf.status) &&
+    `${section.name || section.id} ${section.course} ${section.year} ${section.academicYear || ''}`.toLowerCase().includes(sf.search.toLowerCase())
+  );
+  const departments = [...new Set(appState.courses.map(course => course.department || 'Unassigned'))];
+  const years = [...new Set(appState.sections.map(section => section.year).filter(Boolean))];
+  const academicYears = [...new Set(appState.sections.map(section => section.academicYear).filter(Boolean))];
+  const courseRows = filteredCourses.map(course => {
+    const subjectCount = appState.subjects.filter(subject => subject.course === course.code).length;
+    const sectionCount = appState.sections.filter(section => section.course === course.code).length;
+    const studentCount = appState.students.filter(student => student.course === course.code).length;
+    const inactive = course.status === 'inactive';
+    const key = encodeURIComponent(course.code);
+    return `<tr class="hover:bg-slate-50 dark:hover:bg-slate-800/40"><td class="p-3 font-mono font-bold text-brand-600 dark:text-amber-400">${escapeHtml(course.code)}</td><td class="p-3"><div class="font-semibold">${escapeHtml(course.name)}</div><div class="text-[10px] text-slate-500">${escapeHtml(course.department || 'Department not set')} · ${Number(course.duration) || '—'} years</div></td><td class="p-3 text-center">${subjectCount}</td><td class="p-3 text-center">${sectionCount}</td><td class="p-3 text-center">${studentCount}</td><td class="p-3"><span class="px-2 py-1 rounded-full text-[10px] font-bold ${inactive ? 'bg-slate-200 text-slate-600' : 'bg-emerald-500/10 text-emerald-700'}">${inactive ? 'Inactive' : 'Active'}</span></td><td class="p-3 text-right whitespace-nowrap"><button onclick="openCourseView('${key}')" class="font-bold text-slate-500 mr-2">View</button><button onclick="openCourseEditor('${key}')" class="font-bold text-brand-600 mr-2">Edit</button><button onclick="toggleCourseStatus('${key}')" class="font-bold ${inactive ? 'text-emerald-600' : 'text-rose-600'}">${inactive ? 'Activate' : 'Deactivate'}</button></td></tr>`;
+  }).join('');
+  const sectionRows = filteredSections.map(section => {
+    const studentList = appState.students.filter(student => student.section === section.id);
+    const adviser = appState.teachers.find(teacher => (teacher.username || teacher.id) === section.adviserId);
+    const isFull = Number.isInteger(Number(section.capacity)) && Number(section.capacity) > 0 && studentList.length >= Number(section.capacity);
+    const inactive = section.status === 'inactive';
+    const key = encodeURIComponent(section.id);
+    return `<tr class="hover:bg-slate-50 dark:hover:bg-slate-800/40"><td class="p-3 font-semibold">${escapeHtml(section.name || section.id)}<div class="font-mono text-[10px] text-slate-500">${escapeHtml(section.id)}</div></td><td class="p-3">${escapeHtml(section.course)}</td><td class="p-3">${escapeHtml(section.year || '—')}</td><td class="p-3">${escapeHtml(section.academicYear || '—')}</td><td class="p-3">${escapeHtml(section.semester || '—')}</td><td class="p-3">${escapeHtml(adviser?.name || (section.adviserId ? 'Unavailable teacher' : 'Not assigned'))}</td><td class="p-3 text-center ${isFull ? 'text-rose-600 font-bold' : ''}">${studentList.length}${Number(section.capacity) > 0 ? ` / ${Number(section.capacity)}` : ' / ∞'}${isFull ? '<div class="text-[10px]">Full</div>' : ''}</td><td class="p-3"><span class="px-2 py-1 rounded-full text-[10px] font-bold ${inactive ? 'bg-slate-200 text-slate-600' : 'bg-emerald-500/10 text-emerald-700'}">${inactive ? 'Inactive' : 'Active'}</span></td><td class="p-3 text-right whitespace-nowrap"><button onclick="openSectionView('${key}')" class="font-bold text-slate-500 mr-2">Students</button><button onclick="openSectionEditor('${key}')" class="font-bold text-brand-600 mr-2">Edit</button><button onclick="toggleSectionStatus('${key}')" class="font-bold ${inactive ? 'text-emerald-600' : 'text-rose-600'}">${inactive ? 'Activate' : 'Deactivate'}</button></td></tr>`;
+  }).join('');
+  return `<div class="space-y-6">
+    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3"><div><h1 class="text-xl font-black text-slate-800 dark:text-slate-100">Courses & Sections</h1><p class="mt-1 text-xs text-slate-500">Manage academic programs and their section offerings. Existing relationships and grade history remain linked to stable IDs.</p></div></div>
+    <div class="grid grid-cols-2 xl:grid-cols-4 gap-3">${[['Courses', counts.courses], ['Active courses', counts.activeCourses], ['Sections', counts.sections], ['Active sections', counts.activeSections]].map(([label, value]) => `<div class="glass-panel p-4 rounded-2xl"><p class="text-[10px] uppercase font-extrabold tracking-wider text-slate-500">${label}</p><p class="text-2xl font-black text-brand-600 dark:text-amber-400 mt-2">${value}</p></div>`).join('')}</div>
+    <section class="glass-panel p-5 sm:p-6 rounded-2xl space-y-4"><div class="flex flex-col sm:flex-row justify-between gap-3"><div><h2 class="text-base font-black">Academic Courses</h2><p class="text-xs text-slate-500 mt-1">Programs remain available for historical records after deactivation.</p></div><button onclick="openCourseEditor()" class="px-4 py-2.5 rounded-xl bg-brand-500 hover:bg-brand-600 text-white text-xs font-bold">+ Add Course</button></div>
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-3"><input aria-label="Search courses" placeholder="Search code, name, department" value="${escapeHtml(cf.search)}" oninput="updateCourseFilter('search',this.value)" class="${field}"/><select aria-label="Filter course status" onchange="updateCourseFilter('status',this.value)" class="${field}">${option('all','All statuses',cf.status==='all')}${option('active','Active',cf.status==='active')}${option('inactive','Inactive',cf.status==='inactive')}</select><select aria-label="Filter course department" onchange="updateCourseFilter('department',this.value)" class="${field}">${option('all','All departments',cf.department==='all')}${departments.map(item=>option(item,item,cf.department===item)).join('')}</select></div>
+      <div class="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800"><table class="w-full min-w-[900px] text-left text-xs"><thead class="bg-slate-50 dark:bg-slate-900 text-slate-500 uppercase text-[10px]"><tr><th class="p-3">Code</th><th class="p-3">Program</th><th class="p-3 text-center">Subjects</th><th class="p-3 text-center">Sections</th><th class="p-3 text-center">Students</th><th class="p-3">Status</th><th class="p-3 text-right">Actions</th></tr></thead><tbody class="divide-y divide-slate-100 dark:divide-slate-800">${courseRows || '<tr><td colspan="7" class="p-8 text-center text-slate-500">No courses match these filters.</td></tr>'}</tbody></table></div>
+    </section>
+    <section class="glass-panel p-5 sm:p-6 rounded-2xl space-y-4"><div class="flex flex-col sm:flex-row justify-between gap-3"><div><h2 class="text-base font-black">Sections</h2><p class="text-xs text-slate-500 mt-1">A section connects one program, year, academic year, and semester to its roster.</p></div><button onclick="openSectionEditor()" class="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold" ${activeCourses.length ? '' : 'disabled title="Create an active course first"'}>+ Add Section</button></div>
+      <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-6 gap-3"><input aria-label="Search sections" placeholder="Search sections" value="${escapeHtml(sf.search)}" oninput="updateSectionFilter('search',this.value)" class="${field}"/><select aria-label="Filter section course" onchange="updateSectionFilter('course',this.value)" class="${field}">${option('all','All courses',sf.course==='all')}${appState.courses.map(course=>option(course.code,`${course.code} — ${course.name}`,sf.course===course.code)).join('')}</select><select aria-label="Filter section year" onchange="updateSectionFilter('year',this.value)" class="${field}">${option('all','All years',sf.year==='all')}${years.map(year=>option(year,year,sf.year===year)).join('')}</select><select aria-label="Filter section academic year" onchange="updateSectionFilter('academicYear',this.value)" class="${field}">${option('all','All academic years',sf.academicYear==='all')}${academicYears.map(value=>option(value,value,sf.academicYear===value)).join('')}</select><select aria-label="Filter section semester" onchange="updateSectionFilter('semester',this.value)" class="${field}">${option('all','All semesters',sf.semester==='all')}${CURRICULUM_SEMESTERS.map(value=>option(value,value,sf.semester===value)).join('')}</select><select aria-label="Filter section status" onchange="updateSectionFilter('status',this.value)" class="${field}">${option('all','All statuses',sf.status==='all')}${option('active','Active',sf.status==='active')}${option('inactive','Inactive',sf.status==='inactive')}</select></div>
+      <div class="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800"><table class="w-full min-w-[1150px] text-left text-xs"><thead class="bg-slate-50 dark:bg-slate-900 text-slate-500 uppercase text-[10px]"><tr><th class="p-3">Section</th><th class="p-3">Course</th><th class="p-3">Year</th><th class="p-3">Academic year</th><th class="p-3">Semester</th><th class="p-3">Adviser</th><th class="p-3 text-center">Roster / capacity</th><th class="p-3">Status</th><th class="p-3 text-right">Actions</th></tr></thead><tbody class="divide-y divide-slate-100 dark:divide-slate-800">${sectionRows || '<tr><td colspan="9" class="p-8 text-center text-slate-500">No sections match these filters.</td></tr>'}</tbody></table></div>
+    </section>
+  </div>`;
 }
 
-function handleAddCourse(e) {
-  e.preventDefault();
-  const code = document.getElementById('newCourseCode').value.trim().toUpperCase();
-  const name = document.getElementById('newCourseName').value.trim();
+function updateCourseFilter(key, value) { uiState.courseFilters[key] = value; renderApp(); }
+function updateSectionFilter(key, value) { uiState.sectionFilters[key] = value; renderApp(); }
 
-  if (appState.courses.some(c => c.code === code)) {
-    showToast('Course code already exists.', 'error');
-    return;
+function makeSectionId(course, name) {
+  let suffix = String(name).trim().toUpperCase().replace(/[^A-Z0-9]+/g, '-').replace(/^-|-$/g, '');
+  const prefix = `${String(course).toUpperCase()}-`;
+  if (suffix.startsWith(prefix)) suffix = suffix.slice(prefix.length);
+  if (!suffix) suffix = 'SECTION';
+  return `${course}-${suffix}`;
+}
+
+function openCourseEditor(encodedCode = '') {
+  if (authUser?.role !== 'administrator') return showToast('Only administrators can manage courses.', 'error');
+  const course = encodedCode ? appState.courses.find(item => item.code === decodeURIComponent(encodedCode)) : null;
+  if (encodedCode && !course) return showToast('Course not found.', 'error');
+  const root = document.getElementById('modalRoot');
+  const input = 'w-full px-3 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs';
+  root.innerHTML = `<div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70"><section class="glass-panel w-full max-w-xl rounded-2xl p-5 sm:p-6"><h2 class="text-lg font-black">${course ? 'Edit Course' : 'Add Course'}</h2><form onsubmit="saveCourse(event,'${encodeURIComponent(course?.code || '')}')" class="mt-5 grid sm:grid-cols-2 gap-4"><label class="space-y-1 text-xs font-bold">Course Code<input id="courseCode" required maxlength="20" value="${escapeHtml(course?.code || '')}" ${course ? 'readonly' : ''} class="${input} ${course ? 'opacity-70' : ''}"/></label><label class="space-y-1 text-xs font-bold">Course Name<input id="courseName" required maxlength="120" value="${escapeHtml(course?.name || '')}" class="${input}"/></label><label class="space-y-1 text-xs font-bold">Department (optional)<input id="courseDepartment" maxlength="100" value="${escapeHtml(course?.department || '')}" class="${input}"/></label><label class="space-y-1 text-xs font-bold">Program duration (years)<input id="courseDuration" type="number" min="1" max="10" step="1" value="${escapeHtml(course?.duration || '')}" class="${input}"/></label><label class="space-y-1 text-xs font-bold sm:col-span-2">Description<textarea id="courseDescription" maxlength="1000" rows="3" class="${input}">${escapeHtml(course?.description || '')}</textarea></label><label class="space-y-1 text-xs font-bold">Status<select id="courseStatus" class="${input}"><option value="active" ${course?.status !== 'inactive' ? 'selected' : ''}>Active</option><option value="inactive" ${course?.status === 'inactive' ? 'selected' : ''}>Inactive</option></select></label><div class="sm:col-span-2 flex justify-end gap-2"><button type="button" onclick="closeCourseSectionModal()" class="px-4 py-2 rounded-xl border text-xs font-bold">Cancel</button><button class="px-5 py-2 rounded-xl bg-brand-500 text-white text-xs font-bold">Save Course</button></div></form></section></div>`;
+}
+
+function closeCourseSectionModal() { const root = document.getElementById('modalRoot'); if (root) root.innerHTML = ''; }
+
+async function saveCourse(event, encodedExistingCode = '') {
+  event.preventDefault();
+  if (authUser?.role !== 'administrator') return;
+  const existingCode = encodedExistingCode ? decodeURIComponent(encodedExistingCode) : '';
+  const code = document.getElementById('courseCode').value.trim().toUpperCase();
+  const name = document.getElementById('courseName').value.trim();
+  const department = document.getElementById('courseDepartment').value.trim();
+  const durationText = document.getElementById('courseDuration').value.trim();
+  const duration = durationText ? Number(durationText) : null;
+  if (!/^[A-Z0-9][A-Z0-9-]{1,19}$/.test(code)) return showToast('Course code must be 2–20 letters, numbers, or hyphens.', 'error');
+  if (!name) return showToast('Course name is required.', 'error');
+  if (durationText && (!Number.isInteger(duration) || duration < 1 || duration > 10)) return showToast('Program duration must be a whole number from 1 to 10 years.', 'error');
+  if (appState.courses.some(item => item.code.toLowerCase() === code.toLowerCase() && item.code !== existingCode)) return showToast('That course code already exists.', 'error');
+  const prior = appState.courses.find(item => item.code === existingCode);
+  const saved = { ...(prior || {}), code: existingCode || code, name, description: document.getElementById('courseDescription').value.trim(), department, duration, status: document.getElementById('courseStatus').value, ...(!prior ? { createdAt: new Date().toISOString() } : {}) };
+  try {
+    await syncTableToSupabase('courses', saved.code, saved);
+    if (prior) Object.assign(prior, saved); else appState.courses.push(saved);
+    saveState(false); closeCourseSectionModal(); renderApp(); showToast(prior ? 'Course updated.' : 'Course added.', 'success');
+  } catch (error) { showToast(error.message || 'Course could not be saved. Your entries remain open.', 'error'); }
+}
+
+function openCourseView(encodedCode) {
+  const course = appState.courses.find(item => item.code === decodeURIComponent(encodedCode));
+  if (!course) return showToast('Course not found.', 'error');
+  const subjects = appState.subjects.filter(subject => subject.course === course.code);
+  const sections = appState.sections.filter(section => section.course === course.code);
+  const students = appState.students.filter(student => student.course === course.code);
+  const list = (title, entries) => `<div><h3 class="text-xs font-black uppercase text-slate-500">${title} (${entries.length})</h3><div class="mt-2 text-xs space-y-1 max-h-32 overflow-auto">${entries.map(item => `<div>${escapeHtml(item.title || item.name || item.id)}</div>`).join('') || '<div class="text-slate-400">None</div>'}</div></div>`;
+  document.getElementById('modalRoot').innerHTML = `<div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70"><section class="glass-panel w-full max-w-xl rounded-2xl p-5 sm:p-6 space-y-4"><div><h2 class="text-lg font-black">${escapeHtml(course.code)} — ${escapeHtml(course.name)}</h2><p class="text-xs text-slate-500">${escapeHtml(course.description || 'No description')} · ${escapeHtml(course.department || 'Department not set')} · ${course.status === 'inactive' ? 'Inactive' : 'Active'}</p></div><div class="grid sm:grid-cols-3 gap-4">${list('Curriculum subjects',subjects)}${list('Sections',sections)}${list('Students',students)}</div><div class="flex justify-end"><button onclick="closeCourseSectionModal()" class="px-4 py-2 rounded-xl border text-xs font-bold">Close</button></div></section></div>`;
+}
+
+async function toggleCourseStatus(encodedCode) {
+  if (authUser?.role !== 'administrator') return;
+  const course = appState.courses.find(item => item.code === decodeURIComponent(encodedCode));
+  if (!course) return;
+  const status = course.status === 'inactive' ? 'active' : 'inactive';
+  if (status === 'inactive' && !confirm(`Deactivate ${course.code}? Existing sections, students, subjects, and grades will be preserved.`)) return;
+  const updated = { ...course, status };
+  try { await syncTableToSupabase('courses', course.code, updated); Object.assign(course, updated); saveState(false); renderApp(); showToast(`Course ${status}. Existing academic records remain intact.`, 'success'); }
+  catch (error) { showToast(error.message || 'Course status could not be saved.', 'error'); }
+}
+
+function openSectionEditor(encodedId = '') {
+  if (authUser?.role !== 'administrator') return showToast('Only administrators can manage sections.', 'error');
+  const section = encodedId ? appState.sections.find(item => item.id === decodeURIComponent(encodedId)) : null;
+  if (encodedId && !section) return showToast('Section not found.', 'error');
+  const activeCourses = appState.courses.filter(course => course.status !== 'inactive' || course.code === section?.course);
+  const input = 'w-full px-3 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs';
+  const years = [...new Set([...CURRICULUM_YEAR_LEVELS, ...(appState.sections || []).map(item => item.year).filter(Boolean)])];
+  document.getElementById('modalRoot').innerHTML = `<div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 overflow-y-auto"><section class="glass-panel w-full max-w-2xl rounded-2xl p-5 sm:p-6 my-5"><h2 class="text-lg font-black">${section ? 'Edit Section' : 'Add Section'}</h2><form onsubmit="saveSection(event,'${encodeURIComponent(section?.id || '')}')" class="mt-5 grid sm:grid-cols-2 gap-4"><label class="space-y-1 text-xs font-bold">Section Name<input id="sectionName" required maxlength="80" value="${escapeHtml(section?.name || section?.id || '')}" class="${input}" placeholder="BSIT 1A"/></label><label class="space-y-1 text-xs font-bold">Course<select id="sectionCourse" required class="${input}">${activeCourses.map(course=>`<option value="${escapeHtml(course.code)}" ${course.code === (section?.course || activeCourses[0]?.code) ? 'selected' : ''}>${escapeHtml(course.code)} — ${escapeHtml(course.name)}</option>`).join('')}</select></label><label class="space-y-1 text-xs font-bold">Year level<select id="sectionYear" required class="${input}">${years.map(year=>`<option value="${escapeHtml(year)}" ${year === section?.year ? 'selected' : ''}>${escapeHtml(year)}</option>`).join('')}</select></label><label class="space-y-1 text-xs font-bold">Academic year<input id="sectionAcademicYear" required maxlength="20" value="${escapeHtml(section?.academicYear || '')}" placeholder="2026-2027" class="${input}"/></label><label class="space-y-1 text-xs font-bold">Semester<select id="sectionSemester" required class="${input}">${CURRICULUM_SEMESTERS.map(value=>`<option value="${value}" ${value === section?.semester ? 'selected' : ''}>${value}</option>`).join('')}</select></label><label class="space-y-1 text-xs font-bold">Section adviser<select id="sectionAdviser" class="${input}"><option value="">Not assigned</option>${appState.teachers.map(teacher=>{const id=teacher.username||teacher.id;return `<option value="${escapeHtml(id)}" ${id === section?.adviserId ? 'selected' : ''}>${escapeHtml(teacher.name || id)} (${escapeHtml(id)})</option>`}).join('')}</select></label><label class="space-y-1 text-xs font-bold">Maximum capacity<input id="sectionCapacity" type="number" min="1" max="1000" step="1" value="${escapeHtml(section?.capacity ?? '')}" placeholder="Optional" class="${input}"/><span class="block text-[10px] text-slate-500">Leave blank for no capacity limit.</span></label><label class="space-y-1 text-xs font-bold">Status<select id="sectionStatus" class="${input}"><option value="active" ${section?.status !== 'inactive' ? 'selected' : ''}>Active</option><option value="inactive" ${section?.status === 'inactive' ? 'selected' : ''}>Inactive</option></select></label><div class="sm:col-span-2 flex justify-end gap-2"><button type="button" onclick="closeCourseSectionModal()" class="px-4 py-2 rounded-xl border text-xs font-bold">Cancel</button><button class="px-5 py-2 rounded-xl bg-brand-500 text-white text-xs font-bold" ${activeCourses.length ? '' : 'disabled'}>Save Section</button></div></form></section></div>`;
+}
+
+async function saveSection(event, encodedExistingId = '') {
+  event.preventDefault();
+  if (authUser?.role !== 'administrator') return;
+  const existingId = encodedExistingId ? decodeURIComponent(encodedExistingId) : '';
+  const prior = appState.sections.find(item => item.id === existingId);
+  const name = document.getElementById('sectionName').value.trim();
+  const course = document.getElementById('sectionCourse').value;
+  const year = document.getElementById('sectionYear').value;
+  const academicYear = document.getElementById('sectionAcademicYear').value.trim().replace(/\s*[-–]\s*/, '-');
+  const semester = document.getElementById('sectionSemester').value;
+  const capacityText = document.getElementById('sectionCapacity').value.trim();
+  const capacity = capacityText ? Number(capacityText) : null;
+  const adviserId = document.getElementById('sectionAdviser').value || null;
+  const status = document.getElementById('sectionStatus').value;
+  const courseRecord = appState.courses.find(item => item.code === course);
+  if (!name) return showToast('Section name is required.', 'error');
+  if (!courseRecord || (courseRecord.status === 'inactive' && courseRecord.code !== prior?.course)) return showToast('Choose an active course.', 'error');
+  if (!year) return showToast('Year level is required.', 'error');
+  if (!/^\d{4}\s*[-–]\s*\d{4}$/.test(academicYear) || Number(academicYear.slice(0, 4)) + 1 !== Number(academicYear.slice(-4))) return showToast('Enter an academic year such as 2026-2027.', 'error');
+  if (!CURRICULUM_SEMESTERS.includes(semester)) return showToast('Choose a valid semester.', 'error');
+  if (capacityText && (!Number.isInteger(capacity) || capacity < 1 || capacity > 1000)) return showToast('Capacity must be a whole number from 1 to 1000.', 'error');
+  if (adviserId && !appState.teachers.some(teacher => (teacher.username || teacher.id) === adviserId)) return showToast('Choose an existing teacher as adviser.', 'error');
+  if (status === 'active' && courseRecord?.status === 'inactive') return showToast('Activate the associated course before activating this section.', 'error');
+  const sectionId = prior?.id || makeSectionId(course, name);
+  const currentCount = appState.students.filter(student => student.section === sectionId).length;
+  if (prior && currentCount && (prior.course !== course || prior.year !== year || (prior.academicYear && prior.academicYear !== academicYear) || (prior.semester && prior.semester !== semester))) {
+    return showToast('This section has students. Its course and academic period are locked to preserve enrollment history.', 'error');
   }
-
-  appState.courses.push({ code, name });
-  saveState();
-  renderApp();
-  showToast(`Course ${code} - ${name} added successfully!`, 'success');
+  const duplicate = appState.sections.some(item => item.id !== prior?.id && item.course === course && item.year === year && item.academicYear === academicYear && item.semester === semester && String(item.name || item.id).toLowerCase() === name.toLowerCase());
+  if (duplicate || appState.sections.some(item => item.id !== prior?.id && item.id === sectionId)) return showToast('A section with this name already exists for the same course, year, academic year, and semester.', 'error');
+  if (capacity && capacity < currentCount) return showToast(`Capacity cannot be lower than the ${currentCount} students already assigned.`, 'error');
+  const adviserHistory = Array.isArray(prior?.adviserHistory) ? [...prior.adviserHistory] : [];
+  if (prior && (prior.adviserId || null) !== adviserId) adviserHistory.push({ adviserId: prior.adviserId || null, replacedBy: adviserId, changedAt: new Date().toISOString() });
+  const configurationHistory = Array.isArray(prior?.configurationHistory) ? [...prior.configurationHistory] : [];
+  if (prior && (prior.course !== course || prior.year !== year || prior.academicYear !== academicYear || prior.semester !== semester)) configurationHistory.push({ course: prior.course, year: prior.year, academicYear: prior.academicYear || '', semester: prior.semester || '', changedAt: new Date().toISOString() });
+  const saved = { ...(prior || {}), id: sectionId, name, course, year, academicYear, semester, adviserId, adviserHistory, configurationHistory, capacity, status, ...(!prior ? { createdAt: new Date().toISOString() } : {}) };
+  try { await syncTableToSupabase('sections', sectionId, saved); if (prior) Object.assign(prior, saved); else appState.sections.push(saved); saveState(false); closeCourseSectionModal(); renderApp(); showToast(prior ? 'Section updated.' : 'Section created.', 'success'); }
+  catch (error) { showToast(error.message || 'Section could not be saved. Your entries remain open.', 'error'); }
 }
 
-function handleAddSection(e) {
-  e.preventDefault();
-  const course = document.getElementById('newSecCourse').value;
-  const id = document.getElementById('newSecId').value.trim().toUpperCase();
-  const year = document.getElementById('newSecYear').value.trim();
-
-  if (appState.sections.some(s => s.id === id)) {
-    showToast('Section ID already exists.', 'error');
-    return;
-  }
-
-  appState.sections.push({ id, course, year });
-  saveState();
-  renderApp();
-  showToast(`Section ${id} (${year}) added successfully!`, 'success');
+function openSectionView(encodedId) {
+  const section = appState.sections.find(item => item.id === decodeURIComponent(encodedId));
+  if (!section) return showToast('Section not found.', 'error');
+  const adviser = appState.teachers.find(item => (item.username || item.id) === section.adviserId);
+  const students = appState.students.filter(item => item.section === section.id);
+  document.getElementById('modalRoot').innerHTML = `<div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70"><section class="glass-panel w-full max-w-2xl rounded-2xl p-5 sm:p-6"><h2 class="text-lg font-black">${escapeHtml(section.name || section.id)} — Student Roster</h2><p class="text-xs text-slate-500 mt-1">${escapeHtml(section.course)} · ${escapeHtml(section.year)} · ${escapeHtml(section.academicYear || 'Academic year not set')} · ${escapeHtml(section.semester || 'Semester not set')} · Adviser: ${escapeHtml(adviser?.name || 'Not assigned')}</p><div class="max-h-[55vh] overflow-auto mt-4 divide-y">${students.map(student=>`<div class="py-2 text-xs"><b>${escapeHtml(student.id)}</b> — ${escapeHtml(student.name)}</div>`).join('') || '<p class="py-8 text-center text-xs text-slate-500">No students in this section.</p>'}</div><div class="flex justify-end mt-4"><button onclick="closeCourseSectionModal()" class="px-4 py-2 rounded-xl border text-xs font-bold">Close</button></div></section></div>`;
 }
 
-function handleRemoveSection(id) {
-  if (!confirm(`Remove section ${id}?`)) return;
-  appState.sections = appState.sections.filter(s => s.id !== id);
-  saveState();
-  renderApp();
-  showToast(`Section ${id} removed.`, 'success');
+async function toggleSectionStatus(encodedId) {
+  if (authUser?.role !== 'administrator') return;
+  const section = appState.sections.find(item => item.id === decodeURIComponent(encodedId));
+  if (!section) return;
+  const status = section.status === 'inactive' ? 'active' : 'inactive';
+  if (status === 'inactive' && !confirm(`Deactivate ${section.name || section.id}? Existing students and grade history will be preserved.`)) return;
+  const course = appState.courses.find(item => item.code === section.course);
+  if (status === 'active' && course?.status === 'inactive') return showToast('Activate the associated course before reactivating this section.', 'error');
+  const updated = { ...section, status };
+  try { await syncTableToSupabase('sections', section.id, updated); Object.assign(section, updated); saveState(false); renderApp(); showToast(`Section ${status}. Existing student and grade records were preserved.`, 'success'); }
+  catch (error) { showToast(error.message || 'Section status could not be saved.', 'error'); }
 }
+
+function handleAddCourse(event) { openCourseEditor(); if (event?.preventDefault) event.preventDefault(); }
+function handleAddSection(event) { openSectionEditor(); if (event?.preventDefault) event.preventDefault(); }
+function handleRemoveSection(id) { toggleSectionStatus(encodeURIComponent(id)); }
 
 /* ==========================================================================
    11. CURRICULUM SUBJECTS PAGE
    ========================================================================== */
 function renderSubjectsPage() {
-  uiState.subjCourse = uiState.subjCourse || 'BSIT';
-  const subs = appState.subjects.filter(s => s.course === uiState.subjCourse);
+  if (!appState.courses.length) {
+    return `<div class="glass-panel p-8 rounded-2xl text-center text-sm text-slate-500">Add an academic program in Courses &amp; Sections before creating its curriculum.</div>`;
+  }
+  const filters = uiState.curriculumFilters;
+  const allSubjects = appState.subjects || [];
+  const activeCount = allSubjects.filter(subject => subject.status !== 'inactive').length;
+  const inactiveCount = allSubjects.length - activeCount;
+  const programsWithSubjects = new Set(allSubjects.map(subject => subject.course)).size;
+  const years = getYearLevelOptions();
+  const matching = allSubjects.filter(subject => {
+    if (filters.course !== 'all' && subject.course !== filters.course) return false;
+    if (filters.yearLevel !== 'all' && (filters.yearLevel === 'unassigned' ? !!subject.yearLevel : subject.yearLevel !== filters.yearLevel)) return false;
+    if (filters.semester !== 'all' && (filters.semester === 'unassigned' ? !!subject.semester : subject.semester !== filters.semester)) return false;
+    const status = subject.status === 'inactive' ? 'inactive' : 'active';
+    if (filters.status !== 'all' && status !== filters.status) return false;
+    const needle = String(filters.search || '').trim().toLowerCase();
+    return !needle || `${subject.code} ${subject.title}`.toLowerCase().includes(needle);
+  });
+  const field = 'px-3 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs text-slate-800 dark:text-slate-100';
+  const option = (value, label, selected) => `<option value="${escapeHtml(value)}" ${selected ? 'selected' : ''}>${escapeHtml(label)}</option>`;
 
   return `
     <div class="space-y-6">
-      <div class="glass-panel p-6 rounded-2xl space-y-4">
-        <div class="flex items-center justify-between">
-          <div>
-            <h1 class="text-xl font-black text-slate-800 dark:text-slate-100">Curriculum Subjects</h1>
-            <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">Manage major and minor subjects for each course.</p>
-          </div>
-          <select onchange="uiState.subjCourse = this.value; renderApp();" class="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200">
-            ${appState.courses.map(c => `<option value="${c.code}" ${uiState.subjCourse === c.code ? 'selected' : ''}>${c.code}</option>`).join('')}
-          </select>
-        </div>
-
-        <form onsubmit="handleAddSubject(event)" class="grid grid-cols-1 sm:grid-cols-5 gap-3 pt-2">
-          <input type="text" id="sCode" required placeholder="Subject Code (e.g. IT105)" class="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-mono uppercase text-slate-800 dark:text-slate-100" />
-          <input type="text" id="sTitle" required placeholder="Subject Title" class="sm:col-span-2 px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs text-slate-800 dark:text-slate-100" />
-          <select id="sType" class="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-800 dark:text-slate-200">
-            <option value="major">Major</option>
-            <option value="minor">Minor (Gen Ed)</option>
-          </select>
-          <div class="flex gap-2">
-            <input type="number" id="sUnits" required min="1" max="6" value="3" class="w-16 px-2 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs text-center font-mono text-slate-800 dark:text-slate-100" />
-            <button type="submit" class="flex-1 py-2 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-bold text-xs shadow-md">Add</button>
-          </div>
-        </form>
+      <div class="grid grid-cols-2 xl:grid-cols-4 gap-3">
+        ${[
+          ['Programs with curricula', programsWithSubjects],
+          ['Curriculum subjects', allSubjects.length],
+          ['Active subjects', activeCount],
+          ['Inactive subjects', inactiveCount]
+        ].map(([label, value]) => `<div class="glass-panel p-5 rounded-2xl"><p class="text-[10px] uppercase font-extrabold tracking-wider text-slate-500">${label}</p><p class="text-2xl font-black text-brand-600 dark:text-amber-400 mt-2">${value}</p></div>`).join('')}
       </div>
 
-      <div class="glass-panel p-6 rounded-2xl space-y-4">
-        <h2 class="text-sm font-black text-slate-800 dark:text-slate-100 uppercase tracking-wider">Curriculum for ${uiState.subjCourse} (${subs.length} Subjects)</h2>
-        <div class="overflow-x-auto">
-          <table class="w-full text-left text-xs">
-            <thead>
-              <tr class="border-b border-slate-200 dark:border-slate-800 text-slate-400 uppercase font-bold text-[10px]">
-                <th class="py-3 px-4">Code</th>
-                <th class="py-3 px-4">Subject Title</th>
-                <th class="py-3 px-4 text-center">Units</th>
-                <th class="py-3 px-4 text-center">Type</th>
-                <th class="py-3 px-4 text-right">Action</th>
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-slate-100 dark:divide-slate-800/60">
-              ${subs.map(s => `
-                <tr class="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors">
-                  <td class="py-3 px-4 font-mono font-bold text-brand-600 dark:text-amber-400">${s.code}</td>
-                  <td class="py-3 px-4 font-semibold text-slate-800 dark:text-slate-200">${s.title}</td>
-                  <td class="py-3 px-4 text-center font-mono">${s.units}</td>
-                  <td class="py-3 px-4 text-center">
-                    <span class="px-2 py-0.5 rounded text-[10px] font-bold uppercase ${s.type === 'major' ? 'bg-brand-500/10 text-brand-600 dark:text-brand-400' : 'bg-amber-500/10 text-amber-600 dark:text-amber-400'}">
-                      ${s.type}
-                    </span>
-                  </td>
-                  <td class="py-3 px-4 text-right">
-                    <button type="button" onclick="handleRemoveSubject('${s.id}')" class="text-rose-500 hover:text-rose-700 text-xs font-bold">Remove</button>
-                  </td>
-                </tr>
-              `).join('')}
+      <div class="glass-panel p-6 rounded-2xl space-y-5">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h1 class="text-xl font-black text-slate-800 dark:text-slate-100">Curriculum Subjects</h1>
+            <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">Organize each program’s subjects by year and semester. Existing grades remain linked to their subject IDs.</p>
+          </div>
+          <button type="button" onclick="openSubjectEditor()" class="px-4 py-2.5 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-bold text-xs shadow-md">+ Add Curriculum Subject</button>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-3">
+          <select aria-label="Filter by program" onchange="updateCurriculumFilter('course', this.value)" class="${field}">
+            ${option('all', 'All Programs', filters.course === 'all')}
+            ${appState.courses.map(course => option(course.code, `${course.code} — ${course.name}`, filters.course === course.code)).join('')}
+          </select>
+          <select aria-label="Filter by year" onchange="updateCurriculumFilter('yearLevel', this.value)" class="${field}">
+            ${option('all', 'All Year Levels', filters.yearLevel === 'all')}
+            ${years.map(year => option(year, year, filters.yearLevel === year)).join('')}
+            ${option('unassigned', 'Needs curriculum details', filters.yearLevel === 'unassigned')}
+          </select>
+          <select aria-label="Filter by semester" onchange="updateCurriculumFilter('semester', this.value)" class="${field}">
+            ${option('all', 'All Semesters', filters.semester === 'all')}
+            ${CURRICULUM_SEMESTERS.map(semester => option(semester, semester, filters.semester === semester)).join('')}
+            ${option('unassigned', 'Needs curriculum details', filters.semester === 'unassigned')}
+          </select>
+          <select aria-label="Filter by status" onchange="updateCurriculumFilter('status', this.value)" class="${field}">
+            ${option('all', 'All Statuses', filters.status === 'all')}
+            ${option('active', 'Active', filters.status === 'active')}
+            ${option('inactive', 'Inactive', filters.status === 'inactive')}
+          </select>
+          <input type="search" aria-label="Search subjects" placeholder="Search code or title…" value="${escapeHtml(filters.search)}" oninput="updateCurriculumFilter('search', this.value)" class="${field}" />
+        </div>
+
+        <div class="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+          <table class="w-full min-w-[1050px] text-left text-xs">
+            <thead><tr class="bg-slate-50 dark:bg-slate-900/70 text-slate-500 uppercase font-extrabold text-[10px]">
+              <th class="p-3">Subject Code</th><th class="p-3">Subject Title</th><th class="p-3">Program</th><th class="p-3">Year</th><th class="p-3">Semester</th><th class="p-3 text-center">Units</th><th class="p-3">Status</th><th class="p-3 text-right">Actions</th>
+            </tr></thead>
+            <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+              ${matching.length ? matching.map(subject => {
+                const encodedId = encodeURIComponent(subject.id);
+                const inactive = subject.status === 'inactive';
+                const prereqCount = (subject.prerequisites || []).length;
+                return `<tr class="hover:bg-slate-50/80 dark:hover:bg-slate-800/40">
+                  <td class="p-3 font-mono font-bold text-brand-600 dark:text-amber-400">${escapeHtml(subject.code)}</td>
+                  <td class="p-3 font-semibold text-slate-800 dark:text-slate-200">${escapeHtml(subject.title)}${prereqCount ? `<div class="text-[10px] text-slate-400 mt-1">${prereqCount} prerequisite${prereqCount > 1 ? 's' : ''}</div>` : ''}</td>
+                  <td class="p-3">${escapeHtml(subject.course)}</td><td class="p-3">${escapeHtml(subject.yearLevel || 'Unassigned')}</td><td class="p-3">${escapeHtml(subject.semester || 'Unassigned')}</td>
+                  <td class="p-3 text-center font-mono">${escapeHtml(subject.units)}</td>
+                  <td class="p-3"><span class="px-2 py-1 rounded-full text-[10px] font-bold ${inactive ? 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-300' : 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'}">${inactive ? 'Inactive' : 'Active'}</span></td>
+                  <td class="p-3 text-right whitespace-nowrap"><button type="button" onclick="openSubjectView('${encodedId}')" class="text-slate-500 hover:text-brand-600 font-bold mr-3">View</button><button type="button" onclick="openSubjectEditor('${encodedId}')" class="text-brand-600 dark:text-amber-400 font-bold mr-3">Edit</button><button type="button" onclick="handleRemoveSubject('${encodedId}')" class="${inactive ? 'text-emerald-600' : 'text-rose-600'} font-bold">${inactive ? 'Activate' : 'Deactivate'}</button></td>
+                </tr>`;
+              }).join('') : `<tr><td colspan="8" class="p-10 text-center text-slate-500">No subjects match these filters. Add a curriculum subject or adjust the filters.</td></tr>`}
             </tbody>
           </table>
         </div>
+        <p class="text-[11px] text-slate-500">${matching.length} of ${allSubjects.length} subject${allSubjects.length === 1 ? '' : 's'} shown. Existing subject records without year/semester are retained and marked “Unassigned” until an administrator completes their curriculum details.</p>
       </div>
-    </div>
-  `;
+    </div>`;
 }
 
-function handleAddSubject(e) {
-  e.preventDefault();
-  const course = uiState.subjCourse;
-  const code = document.getElementById('sCode').value.trim().toUpperCase();
-  const title = document.getElementById('sTitle').value.trim();
-  const type = document.getElementById('sType').value;
-  const units = parseInt(document.getElementById('sUnits').value);
+function updateCurriculumFilter(key, value) {
+  uiState.curriculumFilters[key] = value;
+  renderApp();
+}
 
-  const id = `${course}-${code}`;
-  if (appState.subjects.some(s => s.id === id)) {
-    showToast('Subject code already exists in this course.', 'error');
-    return;
+let subjectEditorId = null;
+let subjectEditorReadOnly = false;
+
+function openSubjectView(encodedId) {
+  openSubjectEditor(encodedId, true);
+}
+
+function openSubjectEditor(encodedId = '', readOnly = false) {
+  if (authUser?.role !== 'administrator') return showToast('Only administrators can manage curricula.', 'error');
+  const id = encodedId ? decodeURIComponent(encodedId) : '';
+  const subject = id ? appState.subjects.find(item => item.id === id) : null;
+  if (id && !subject) return showToast('Curriculum subject not found.', 'error');
+  subjectEditorId = id || null;
+  subjectEditorReadOnly = readOnly;
+  const root = document.getElementById('modalRoot');
+  const value = key => escapeHtml(subject?.[key] ?? '');
+  const disabled = readOnly ? 'disabled' : '';
+  const selectedCourse = subject?.course || uiState.curriculumFilters.course !== 'all' && uiState.curriculumFilters.course || appState.courses[0]?.code || '';
+  const prereqs = subject?.prerequisites || [];
+  const inputClass = 'w-full px-3 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs text-slate-800 dark:text-slate-100';
+  root.innerHTML = `
+    <div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-sm overflow-y-auto">
+      <section class="glass-panel w-full max-w-3xl rounded-3xl shadow-2xl overflow-hidden">
+        <header class="flex items-center justify-between p-5 sm:p-6 border-b border-slate-200 dark:border-slate-800"><div><h2 class="text-lg font-black text-slate-900 dark:text-white">${readOnly ? 'Curriculum Subject Details' : subject ? 'Edit Curriculum Subject' : 'Add Curriculum Subject'}</h2><p class="text-xs text-slate-500 mt-1">Subject identifiers remain stable so historical grades stay attached.</p></div><button type="button" onclick="closeSubjectEditor()" class="p-2 rounded-xl hover:bg-slate-200 dark:hover:bg-slate-800">✕</button></header>
+        <form onsubmit="saveCurriculumSubject(event)" class="p-5 sm:p-6 space-y-4">
+          <input type="hidden" id="currSubjectId" value="${value('id')}" />
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <label class="space-y-1 text-xs font-bold">Subject code<input id="currSubjectCode" required maxlength="24" value="${value('code')}" ${disabled} class="${inputClass} font-mono uppercase" placeholder="e.g. IT101" /></label>
+            <label class="space-y-1 text-xs font-bold">Subject title<input id="currSubjectTitle" required maxlength="160" value="${value('title')}" ${disabled} class="${inputClass}" placeholder="Subject title" /></label>
+            <label class="space-y-1 text-xs font-bold">Academic program<select id="currSubjectCourse" required ${disabled} onchange="refreshPrerequisiteOptions()" class="${inputClass}">${appState.courses.map(course => `<option value="${escapeHtml(course.code)}" ${selectedCourse === course.code ? 'selected' : ''}>${escapeHtml(course.code)} — ${escapeHtml(course.name)}</option>`).join('')}</select></label>
+            <label class="space-y-1 text-xs font-bold">Year level<select id="currSubjectYear" required ${disabled} class="${inputClass}"><option value="">Select year</option>${getYearLevelOptions().map(year => `<option value="${escapeHtml(year)}" ${subject?.yearLevel === year ? 'selected' : ''}>${escapeHtml(year)}</option>`).join('')}</select></label>
+            <label class="space-y-1 text-xs font-bold">Semester<select id="currSubjectSemester" required ${disabled} class="${inputClass}"><option value="">Select semester</option>${CURRICULUM_SEMESTERS.map(semester => `<option value="${semester}" ${subject?.semester === semester ? 'selected' : ''}>${semester}</option>`).join('')}</select></label>
+            <label class="space-y-1 text-xs font-bold">Units<input id="currSubjectUnits" type="number" required min="0.01" max="30" step="0.01" value="${value('units') || '3'}" ${disabled} class="${inputClass}" /></label>
+            <label class="space-y-1 text-xs font-bold">Status<select id="currSubjectStatus" ${disabled} class="${inputClass}"><option value="active" ${(subject?.status || 'active') !== 'inactive' ? 'selected' : ''}>Active</option><option value="inactive" ${subject?.status === 'inactive' ? 'selected' : ''}>Inactive</option></select></label>
+            <label class="space-y-1 text-xs font-bold sm:col-span-2">Prerequisites <select id="currSubjectPrerequisites" multiple ${disabled} class="${inputClass} min-h-28">${appState.subjects.filter(item => item.course === selectedCourse && item.id !== id).map(item => `<option value="${escapeHtml(item.id)}" ${prereqs.includes(item.id) ? 'selected' : ''}>${escapeHtml(item.code)} — ${escapeHtml(item.title)}</option>`).join('')}</select><span class="block font-normal text-slate-500">Optional. Use Ctrl (Windows) or Command (Mac) to select multiple.</span></label>
+            <label class="space-y-1 text-xs font-bold sm:col-span-2">Description (optional)<textarea id="currSubjectDescription" maxlength="1500" rows="3" ${disabled} class="${inputClass}" placeholder="Brief subject description">${value('description')}</textarea></label>
+          </div>
+          <div class="flex justify-end gap-2 pt-2"><button type="button" onclick="closeSubjectEditor()" class="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-bold">${readOnly ? 'Close' : 'Cancel'}</button>${readOnly ? '' : `<button type="submit" class="px-5 py-2 rounded-xl bg-brand-500 hover:bg-brand-600 text-white text-xs font-bold">${subject ? 'Save Changes' : 'Create Subject'}</button>`}</div>
+        </form>
+      </section>
+    </div>`;
+}
+
+function refreshPrerequisiteOptions() {
+  const select = document.getElementById('currSubjectPrerequisites');
+  const courseInput = document.getElementById('currSubjectCourse');
+  const id = document.getElementById('currSubjectId')?.value || '';
+  if (!select || !courseInput) return;
+  const selected = [...select.selectedOptions].map(option => option.value);
+  select.innerHTML = appState.subjects
+    .filter(item => item.course === courseInput.value && item.id !== id)
+    .map(item => `<option value="${escapeHtml(item.id)}" ${selected.includes(item.id) ? 'selected' : ''}>${escapeHtml(item.code)} — ${escapeHtml(item.title)}</option>`)
+    .join('');
+}
+
+function closeSubjectEditor() {
+  subjectEditorId = null;
+  subjectEditorReadOnly = false;
+  const root = document.getElementById('modalRoot');
+  if (root) root.innerHTML = '';
+}
+
+async function saveCurriculumSubject(event) {
+  event.preventDefault();
+  if (authUser?.role !== 'administrator' || subjectEditorReadOnly) return;
+  const existing = subjectEditorId && appState.subjects.find(item => item.id === subjectEditorId);
+  const code = document.getElementById('currSubjectCode').value.trim().toUpperCase();
+  const title = document.getElementById('currSubjectTitle').value.trim();
+  const course = document.getElementById('currSubjectCourse').value;
+  const yearLevel = document.getElementById('currSubjectYear').value;
+  const semester = document.getElementById('currSubjectSemester').value;
+  const units = Number(document.getElementById('currSubjectUnits').value);
+  const status = document.getElementById('currSubjectStatus').value === 'inactive' ? 'inactive' : 'active';
+  const description = document.getElementById('currSubjectDescription').value.trim();
+  const prerequisites = [...document.getElementById('currSubjectPrerequisites').selectedOptions].map(option => option.value);
+  if (!appState.courses.some(item => item.code === course)) return showToast('Choose a program that exists in Courses & Sections.', 'error');
+  if (!/^[A-Z0-9][A-Z0-9-]{1,23}$/.test(code)) return showToast('Subject code must use 2–24 letters, numbers, or hyphens.', 'error');
+  if (!title) return showToast('Subject title is required.', 'error');
+  if (!getYearLevelOptions().includes(yearLevel)) return showToast('Choose a valid year level.', 'error');
+  if (!CURRICULUM_SEMESTERS.includes(semester)) return showToast('Choose a valid semester.', 'error');
+  if (!Number.isFinite(units) || units <= 0 || units > 30) return showToast('Units must be a number greater than zero and no more than 30.', 'error');
+  if (appState.subjects.some(item => item.id !== existing?.id && item.course === course && item.code.toLowerCase() === code.toLowerCase())) {
+    return showToast('That subject code already exists in this program.', 'error');
   }
+  if (prerequisites.some(prerequisiteId => prerequisiteId === existing?.id)) return showToast('A subject cannot be its own prerequisite.', 'error');
+  if (prerequisites.some(prerequisiteId => !appState.subjects.some(item => item.id === prerequisiteId && item.course === course))) {
+    return showToast('Prerequisites must be existing subjects in the same program.', 'error');
+  }
+  if (hasPrerequisiteCycle(existing?.id || `${course}-${code}`, prerequisites)) return showToast('These prerequisites would create a circular prerequisite chain.', 'error');
 
-  appState.subjects.push({ id, course, code, title, type, units });
-  saveState();
-  renderApp();
-  showToast(`Subject ${code} added successfully!`, 'success');
+  const subject = {
+    ...(existing || {}),
+    id: existing?.id || `${course}-${code}`,
+    course, code, title, units, yearLevel, semester, prerequisites, description, status,
+    type: existing?.type || 'major'
+  };
+  try {
+    await syncTableToSupabase('subjects', subject.id, subject);
+    const index = appState.subjects.findIndex(item => item.id === subject.id);
+    if (index < 0) appState.subjects.push(subject);
+    else appState.subjects[index] = subject;
+    saveState(false);
+    closeSubjectEditor();
+    renderApp();
+    showToast(existing ? `${code} updated.` : `${code} added to ${course}.`, 'success');
+  } catch (error) {
+    showToast(error.message || 'The subject could not be saved. Your form entries are still open.', 'error');
+  }
 }
 
-function handleRemoveSubject(id) {
-  if (!confirm('Remove this subject?')) return;
-  appState.subjects = appState.subjects.filter(s => s.id !== id);
-  saveState();
-  renderApp();
-  showToast('Subject removed.', 'success');
+async function handleRemoveSubject(encodedId) {
+  if (authUser?.role !== 'administrator') return showToast('Only administrators can manage curricula.', 'error');
+  const id = decodeURIComponent(encodedId);
+  const subject = appState.subjects.find(item => item.id === id);
+  if (!subject) return;
+  const nextStatus = subject.status === 'inactive' ? 'active' : 'inactive';
+  const prompt = nextStatus === 'inactive'
+    ? `Deactivate ${subject.code}? Existing student assignments and grades will be preserved.`
+    : `Reactivate ${subject.code} for future curriculum assignments?`;
+  if (!confirm(prompt)) return;
+  const updated = { ...subject, status: nextStatus };
+  try {
+    await syncTableToSupabase('subjects', updated.id, updated);
+    appState.subjects = appState.subjects.map(item => item.id === id ? updated : item);
+    saveState(false);
+    renderApp();
+    showToast(nextStatus === 'inactive' ? `${subject.code} deactivated; history was preserved.` : `${subject.code} reactivated.`, 'success');
+  } catch (error) {
+    showToast(error.message || 'The subject status could not be saved.', 'error');
+  }
 }
 
 /* ==========================================================================
@@ -2209,6 +2931,88 @@ function renderLogPage() {
 /* ==========================================================================
    13. SETTINGS PAGE
    ========================================================================== */
+function renderTeachersPage() {
+  if (authUser?.role !== 'administrator') return '<div class="glass-panel p-6 rounded-2xl">Only administrators can manage faculty.</div>';
+  const filters = uiState.facultyFilters;
+  const faculty = appState.teachers || [];
+  const active = faculty.filter(item => item.status !== 'inactive');
+  const assigned = teacher => (teacher.assignments || []).some(item => String(item.status || 'active').toLowerCase() === 'active');
+  const departments = [...new Set(faculty.map(item => item.department).filter(Boolean))];
+  const shown = faculty.filter(item => {
+    const status = item.status === 'inactive' ? 'inactive' : 'active';
+    const haystack = `${item.employeeId || ''} ${item.name || ''} ${item.email || ''} ${item.username || ''}`.toLowerCase();
+    return (filters.status === 'all' || filters.status === status) &&
+      (filters.department === 'all' || item.department === filters.department) &&
+      haystack.includes(String(filters.search || '').toLowerCase());
+  });
+  const field = 'px-3 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs text-slate-800 dark:text-slate-100';
+  return `<div class="space-y-6">
+    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3"><div><h1 class="text-xl font-black">Faculty Management</h1><p class="text-xs text-slate-500 mt-1">Register professor accounts and assign teaching responsibilities independently from section adviser roles.</p></div><button onclick="openTeacherEditor()" class="px-4 py-2.5 rounded-xl bg-brand-500 text-white text-xs font-bold">+ Add Professor</button></div>
+    <div class="grid grid-cols-2 xl:grid-cols-4 gap-3">${[['Total professors',faculty.length],['Active',active.length],['Inactive',faculty.length-active.length],['With teaching assignments',faculty.filter(assigned).length]].map(([label,value])=>`<div class="glass-panel p-4 rounded-2xl"><p class="text-[10px] uppercase font-extrabold text-slate-500">${label}</p><p class="mt-2 text-2xl font-black text-brand-600 dark:text-amber-400">${value}</p></div>`).join('')}</div>
+    <section class="glass-panel p-5 sm:p-6 rounded-2xl space-y-4"><div class="grid grid-cols-1 sm:grid-cols-3 gap-3"><input aria-label="Search faculty" class="${field}" placeholder="Search employee ID, name, email, username" value="${escapeHtml(filters.search)}" oninput="updateFacultyFilter('search',this.value)"/><select aria-label="Filter faculty department" class="${field}" onchange="updateFacultyFilter('department',this.value)"><option value="all">All departments</option>${departments.map(department=>`<option value="${escapeHtml(department)}" ${department===filters.department?'selected':''}>${escapeHtml(department)}</option>`).join('')}</select><select aria-label="Filter faculty status" class="${field}" onchange="updateFacultyFilter('status',this.value)"><option value="all">All statuses</option><option value="active" ${filters.status==='active'?'selected':''}>Active</option><option value="inactive" ${filters.status==='inactive'?'selected':''}>Inactive</option></select></div>
+      <div class="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800"><table class="w-full min-w-[1000px] text-left text-xs"><thead class="bg-slate-50 dark:bg-slate-900 uppercase text-[10px] text-slate-500"><tr><th class="p-3">Employee ID</th><th class="p-3">Professor</th><th class="p-3">Email</th><th class="p-3">Department</th><th class="p-3 text-center">Assignments</th><th class="p-3">Status</th><th class="p-3 text-right">Actions</th></tr></thead><tbody class="divide-y divide-slate-100 dark:divide-slate-800">${shown.map(item=>{const key=encodeURIComponent(item.username||item.id);const count=(item.assignments||[]).filter(a=>String(a.status||'active').toLowerCase()==='active').length;const inactive=item.status==='inactive';return `<tr><td class="p-3 font-mono font-bold">${escapeHtml(item.employeeId||'—')}</td><td class="p-3"><div class="font-bold">${escapeHtml(item.name||'')}</div><div class="text-[10px] text-slate-500">${escapeHtml(item.username||item.id)}${item.academicRank?` · ${escapeHtml(item.academicRank)}`:''}</div></td><td class="p-3">${escapeHtml(item.email||'')}${item.pendingEmail?`<div class="text-[10px] text-amber-600">Email change awaiting confirmation: ${escapeHtml(item.pendingEmail)}</div>`:''}</td><td class="p-3">${escapeHtml(item.department||'—')}</td><td class="p-3 text-center">${count}</td><td class="p-3"><span class="px-2 py-1 rounded-full text-[10px] font-bold ${inactive?'bg-slate-200 text-slate-600':'bg-emerald-500/10 text-emerald-700'}">${inactive?'Inactive':'Active'}</span></td><td class="p-3 text-right whitespace-nowrap"><button onclick="openTeacherView('${key}')" class="font-bold text-slate-500 mr-2">View</button><button onclick="openTeacherEditor('${key}')" class="font-bold text-brand-600 mr-2">Edit</button><button onclick="openTeacherAssignments('${key}')" class="font-bold text-violet-600 mr-2">Assignments</button><button onclick="toggleTeacherStatus('${key}')" class="font-bold ${inactive?'text-emerald-600':'text-rose-600'}">${inactive?'Activate':'Deactivate'}</button></td></tr>`}).join('')||'<tr><td colspan="7" class="p-10 text-center text-slate-500">No faculty records match these filters.</td></tr>'}</tbody></table></div>
+    </section></div>`;
+}
+
+function updateFacultyFilter(key,value){uiState.facultyFilters[key]=value;renderApp();}
+
+function openTeacherEditor(encodedUsername='') {
+  if(authUser?.role!=='administrator')return showToast('Only administrators can manage faculty.','error');
+  const username=encodedUsername?decodeURIComponent(encodedUsername):'';
+  const teacher= username ? appState.teachers.find(item=>(item.username||item.id)===username):null;
+  if(username&&!teacher)return showToast('Faculty record not found.','error');
+  const cls='w-full px-3 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs';
+  document.getElementById('modalRoot').innerHTML=`<div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 overflow-y-auto"><section class="glass-panel w-full max-w-2xl rounded-2xl p-5 sm:p-6 my-5"><h2 class="text-lg font-black">${teacher?'Edit Professor':'Enroll Professor'}</h2><p class="text-xs text-slate-500 mt-1">A secure one-time password is generated for new accounts. Passwords are never stored in the faculty record.</p><form onsubmit="saveTeacherProfile(event,'${encodeURIComponent(username)}')" class="mt-5 grid sm:grid-cols-2 gap-4"><label class="space-y-1 text-xs font-bold">Employee ID<input id="facultyEmployeeId" required maxlength="30" value="${escapeHtml(teacher?.employeeId||'')}" class="${cls}" ${teacher?'readonly':''}/></label><label class="space-y-1 text-xs font-bold">Username<input id="facultyUsername" required maxlength="32" pattern="[a-zA-Z0-9._-]{3,32}" value="${escapeHtml(teacher?.username||'')}" class="${cls}" ${teacher?'readonly':''}/></label><label class="space-y-1 text-xs font-bold">First name<input id="facultyFirstName" required maxlength="60" value="${escapeHtml(teacher?.firstName||'')}" class="${cls}"/></label><label class="space-y-1 text-xs font-bold">Middle name<input id="facultyMiddleName" maxlength="60" value="${escapeHtml(teacher?.middleName||'')}" class="${cls}"/></label><label class="space-y-1 text-xs font-bold">Last name<input id="facultyLastName" required maxlength="60" value="${escapeHtml(teacher?.lastName||'')}" class="${cls}"/></label><label class="space-y-1 text-xs font-bold">Email<input id="facultyEmail" type="email" required value="${escapeHtml(teacher?.email||'')}" class="${cls}"/></label><label class="space-y-1 text-xs font-bold">Department<input id="facultyDepartment" required maxlength="100" value="${escapeHtml(teacher?.department||'')}" class="${cls}" placeholder="Academic department"/></label><label class="space-y-1 text-xs font-bold">Contact number (optional)<input id="facultyContact" type="tel" maxlength="30" value="${escapeHtml(teacher?.contactNumber||'')}" class="${cls}"/></label><label class="space-y-1 text-xs font-bold">Academic rank (optional)<input id="facultyRank" maxlength="80" value="${escapeHtml(teacher?.academicRank||'')}" class="${cls}" placeholder="Instructor, Assistant Professor…"/></label>${teacher?`<p class="sm:col-span-2 text-[11px] text-slate-500">Email changes require confirmation at the current and new addresses. Confirmation links will be provided after saving.</p>`:''}<div class="sm:col-span-2 flex justify-end gap-2"><button type="button" onclick="closeCourseSectionModal()" class="px-4 py-2 rounded-xl border text-xs font-bold">Cancel</button><button class="px-5 py-2 rounded-xl bg-brand-500 text-white text-xs font-bold">${teacher?'Save Changes':'Create Faculty Account'}</button></div></form></section></div>`;
+}
+
+async function saveTeacherProfile(event,encodedUsername='') {
+  event.preventDefault();if(authUser?.role!=='administrator')return;
+  const username=encodedUsername?decodeURIComponent(encodedUsername):document.getElementById('facultyUsername').value.trim().toLowerCase();
+  const teacher={username,employeeId:document.getElementById('facultyEmployeeId').value.trim(),firstName:document.getElementById('facultyFirstName').value.trim(),middleName:document.getElementById('facultyMiddleName').value.trim(),lastName:document.getElementById('facultyLastName').value.trim(),email:document.getElementById('facultyEmail').value.trim().toLowerCase(),department:document.getElementById('facultyDepartment').value.trim(),contactNumber:document.getElementById('facultyContact').value.trim(),academicRank:document.getElementById('facultyRank').value.trim()};
+  if(!/^[A-Z0-9-]{3,30}$/i.test(teacher.employeeId)||!teacher.firstName||!teacher.lastName||!teacher.department||!/^[-a-z0-9._]{3,32}$/i.test(username)||!/^\S+@\S+\.\S+$/.test(teacher.email))return showToast('Complete the required faculty fields with valid values.','error');
+  const session=getAuthSession();if(!session?.accessToken)return showToast('Please sign in again before saving faculty.','error');
+  const prior=appState.teachers.find(item=>(item.username||item.id)===username);
+  try{
+    const response=await fetch(`/api/auth/${prior?'update-teacher':'enroll-teacher'}`,{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${session.accessToken}`},body:JSON.stringify({teacher})});
+    const result=await response.json().catch(()=>({}));if(!response.ok)throw new Error(result.error||'Faculty record could not be saved.');
+    const saved=result.teacher||{...teacher,name:[teacher.firstName,teacher.middleName,teacher.lastName].filter(Boolean).join(' '),status:'active',assignments:[],assignmentHistory:[],createdAt:new Date().toISOString()};
+    const index=appState.teachers.findIndex(item=>(item.username||item.id)===username);if(index<0)appState.teachers.push(saved);else appState.teachers[index]={...appState.teachers[index],...saved};
+    saveState(false);closeCourseSectionModal();renderApp();
+    if(result.temporaryPassword)window.prompt(`Share this one-time sign-in password securely with ${saved.name}. They should change it after signing in.`,result.temporaryPassword);
+    if(result.verificationLinks?.length)for(const item of result.verificationLinks)window.prompt(`Send this one-time email confirmation link to ${item.recipient} through a secure channel.`,item.actionLink);
+    showToast(prior?'Professor details updated.':'Professor account created.','success');
+  }catch(error){showToast(error.message||'Faculty details could not be saved.','error');}
+}
+
+function openTeacherView(encodedUsername) {
+  const username=decodeURIComponent(encodedUsername);const teacher=appState.teachers.find(item=>(item.username||item.id)===username);if(!teacher)return showToast('Faculty record not found.','error');
+  const assignments=(teacher.assignments||[]).filter(item=>String(item.status||'active').toLowerCase()==='active');
+  const details=assignments.map(item=>{const section=appState.sections.find(value=>value.id===item.sectionId);const subject=appState.subjects.find(value=>value.id===item.subjectId);return `<div class="py-2 border-b border-slate-100 dark:border-slate-800 text-xs">${escapeHtml(subject?.code||item.subjectId)} — ${escapeHtml(subject?.title||'Subject')} · ${escapeHtml(section?.name||section?.id||item.sectionId)} · ${escapeHtml(item.academicYear)} · ${escapeHtml(item.semester)}</div>`}).join('')||'<p class="text-xs text-slate-500">No active teaching assignments.</p>';
+  document.getElementById('modalRoot').innerHTML=`<div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70"><section class="glass-panel w-full max-w-xl rounded-2xl p-5 sm:p-6"><h2 class="text-lg font-black">${escapeHtml(teacher.name||username)}</h2><div class="mt-3 grid grid-cols-2 gap-2 text-xs"><div>Employee ID: <b>${escapeHtml(teacher.employeeId||'—')}</b></div><div>Username: <b>${escapeHtml(username)}</b></div><div>Email: <b>${escapeHtml(teacher.email||'—')}</b></div><div>Department: <b>${escapeHtml(teacher.department||'—')}</b></div><div>Rank: <b>${escapeHtml(teacher.academicRank||'—')}</b></div><div>Contact: <b>${escapeHtml(teacher.contactNumber||'—')}</b></div><div>Account: <b>${teacher.status==='inactive'?'Inactive':'Active'}</b></div><div>Assignments: <b>${assignments.length}</b></div></div><h3 class="mt-5 mb-1 text-xs uppercase font-black text-slate-500">Assigned classes</h3><div class="max-h-56 overflow-auto">${details}</div><div class="mt-4 flex justify-end"><button onclick="closeCourseSectionModal()" class="px-4 py-2 rounded-xl border text-xs font-bold">Close</button></div></section></div>`;
+}
+
+function openTeacherAssignments(encodedUsername) {
+  if(authUser?.role!=='administrator')return showToast('Only administrators can assign teaching responsibilities.','error');
+  const username=decodeURIComponent(encodedUsername);const teacher=appState.teachers.find(item=>(item.username||item.id)===username);if(!teacher)return showToast('Faculty record not found.','error');if(teacher.status==='inactive')return showToast('Activate this professor before assigning classes.','error');
+  const choices=[];
+  for(const section of appState.sections){const course=appState.courses.find(item=>item.code===section.course);if(section.status==='inactive'||course?.status==='inactive'||!section.academicYear||!section.semester||!section.year)continue;
+    for(const subject of appState.subjects){if(subject.course!==section.course||subject.yearLevel!==section.year||subject.semester!==section.semester||subject.status==='inactive')continue;const id=`${section.id}|||${subject.id}`;choices.push({id,sectionId:section.id,subjectId:subject.id,academicYear:section.academicYear,semester:section.semester,label:`${subject.code} — ${subject.title} · ${section.name||section.id} · ${section.academicYear} · ${section.semester}`});}}
+  const current=new Set((teacher.assignments||[]).filter(item=>String(item.status||'active').toLowerCase()==='active').map(item=>`${item.sectionId}|||${item.subjectId}`));
+  const root=document.getElementById('modalRoot');root.innerHTML=`<div class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70"><section class="glass-panel w-full max-w-3xl rounded-2xl p-5 sm:p-6"><h2 class="text-lg font-black">Teaching Assignments</h2><p class="text-xs text-slate-500 mt-1">${escapeHtml(teacher.name)} · Select exact subject and section offerings. Adviser roles do not grant subject-teaching access.</p><form onsubmit="saveTeacherAssignments(event,'${encodeURIComponent(username)}')" class="mt-4"><div class="max-h-[55vh] overflow-auto divide-y divide-slate-100 dark:divide-slate-800">${choices.map(item=>`<label class="flex gap-3 p-3 items-start"><input type="checkbox" name="facultyAssignment" value="${escapeHtml(encodeURIComponent(item.id))}" ${current.has(item.id)?'checked':''} class="mt-1 accent-amber-500"/><span class="text-xs"><b>${escapeHtml(item.label)}</b><span class="block text-[10px] text-slate-500">Course ${escapeHtml(appState.sections.find(section=>section.id===item.sectionId)?.course||'')}</span></span></label>`).join('')||'<p class="p-8 text-center text-xs text-slate-500">No active section and curriculum subject combinations are available.</p>'}</div><div class="mt-4 flex justify-end gap-2"><button type="button" onclick="closeCourseSectionModal()" class="px-4 py-2 rounded-xl border text-xs font-bold">Cancel</button><button class="px-4 py-2 rounded-xl bg-brand-500 text-white text-xs font-bold">Save Assignments</button></div></form></section></div>`;
+}
+
+async function saveTeacherAssignments(event,encodedUsername){
+  event.preventDefault();if(authUser?.role!=='administrator')return;const username=decodeURIComponent(encodedUsername);const teacher=appState.teachers.find(item=>(item.username||item.id)===username);if(!teacher)return;
+  const choices=new Map();for(const section of appState.sections)for(const subject of appState.subjects)if(section.course===subject.course&&section.year===subject.yearLevel&&section.semester===subject.semester)choices.set(`${section.id}|||${subject.id}`,{sectionId:section.id,subjectId:subject.id,academicYear:section.academicYear,semester:section.semester});
+  const selected=[...document.querySelectorAll('input[name="facultyAssignment"]:checked')].map(input=>choices.get(decodeURIComponent(input.value))).filter(Boolean);const session=getAuthSession();
+  try{const response=await fetch('/api/auth/save-teacher-assignments',{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${session.accessToken}`},body:JSON.stringify({username,assignments:selected})});const result=await response.json().catch(()=>({}));if(!response.ok)throw new Error(result.error||'Assignments could not be saved.');const activeIds=new Set((result.assignments||[]).map(item=>item.id));const old=teacher.assignments||[];const inactive=old.filter(item=>String(item.status||'active').toLowerCase()!=='active'||!activeIds.has(item.id)).map(item=>activeIds.has(item.id)?item:{...item,status:'inactive'});teacher.assignments=[...(result.assignments||[]),...inactive];saveState(false);closeCourseSectionModal();renderApp();showToast('Teaching assignments saved.','success');}catch(error){showToast(error.message||'Teaching assignments could not be saved.','error');}
+}
+
+async function toggleTeacherStatus(encodedUsername){
+  if(authUser?.role!=='administrator')return;const username=decodeURIComponent(encodedUsername);const teacher=appState.teachers.find(item=>(item.username||item.id)===username);if(!teacher)return;const status=teacher.status==='inactive'?'active':'inactive';if(!confirm(`${status==='inactive'?'Deactivate':'Reactivate'} ${teacher.name||username}? ${status==='inactive'?'They will lose access to protected teacher features, while assignments and grades remain.':'They will regain access to their active teaching assignments.'}`))return;
+  try{const response=await fetch('/api/auth/set-teacher-status',{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${getAuthSession()?.accessToken||''}`},body:JSON.stringify({username,status})});const result=await response.json().catch(()=>({}));if(!response.ok)throw new Error(result.error||'Faculty status could not be changed.');teacher.status=status;saveState(false);renderApp();showToast(`Professor ${status}.`,'success');}catch(error){showToast(error.message||'Faculty status could not be changed.','error');}
+}
+
 function renderSettingsPage() {
   const s = appState.settings;
   return `
@@ -2272,30 +3076,9 @@ function renderSettingsPage() {
       </div>
 
       <div class="glass-panel p-6 rounded-2xl space-y-4">
-        <div>
-          <h2 class="text-sm font-black text-slate-800 dark:text-slate-100 uppercase tracking-wider">Teacher Accounts</h2>
-          <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">Add faculty members who can sign in to the Teacher Portal.</p>
-        </div>
-        <form onsubmit="handleAddTeacher(event)" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <input type="text" id="newTName" required placeholder="Full name (e.g. Prof. Juan Dela Cruz)" class="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-400" />
-          <input type="email" id="newTEmail" placeholder="Email (optional)" class="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-400" />
-          <input type="text" id="newTUser" required placeholder="Username" class="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-mono text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-400" />
-          <input type="text" id="newTPass" required minlength="6" placeholder="Password (min 6 characters)" class="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-mono text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-400" />
-          <div class="sm:col-span-2 flex justify-end">
-            <button type="submit" class="px-5 py-2.5 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-bold text-xs shadow-md transition-all">+ Add Teacher</button>
-          </div>
-        </form>
-        <div class="space-y-2">
-          ${(appState.teachers || []).map(t => `
-            <div class="flex items-center justify-between p-3 rounded-xl bg-slate-100 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800">
-              <div>
-                <div class="text-xs font-bold text-slate-800 dark:text-slate-200">${t.name}</div>
-                <div class="text-[10px] text-slate-500 font-mono">${t.username}${t.email ? ' • ' + t.email : ''}</div>
-              </div>
-              ${t.username === authUser.username ? '<span class="text-[10px] font-bold text-emerald-600">You</span>' : `<button type="button" onclick="handleRemoveTeacher('${t.username}')" class="text-rose-500 hover:text-rose-700 text-xs font-bold">Remove</button>`}
-            </div>
-          `).join('')}
-        </div>
+        <h2 class="text-sm font-black text-slate-800 dark:text-slate-100 uppercase tracking-wider">Faculty Management</h2>
+        <p class="text-xs text-slate-500 dark:text-slate-400">Faculty accounts and teaching assignments are managed on the dedicated Faculty Management page.</p>
+        <button type="button" onclick="switchPage('faculty')" class="px-4 py-2 rounded-xl bg-brand-500 text-white text-xs font-bold">Open Faculty Management</button>
       </div>
 
       <div class="glass-panel p-6 rounded-2xl space-y-3">
@@ -2317,29 +3100,13 @@ function handleReleasedTerm(val) {
   showToast('Student view updated.', 'success');
 }
 
-function handleAddTeacher(e) {
-  e.preventDefault();
-  const name = document.getElementById('newTName').value.trim();
-  const email = document.getElementById('newTEmail').value.trim();
-  const username = document.getElementById('newTUser').value.trim();
-  const password = document.getElementById('newTPass').value;
-  if (appState.teachers.some(t => t.username.toLowerCase() === username.toLowerCase())) {
-    showToast('That username is already taken.', 'error');
-    return;
-  }
-  appState.teachers.push({ username, password, name, email });
-  saveState();
-  renderApp();
-  showToast(`Teacher account for ${name} created!`, 'success');
+async function handleAddTeacher(e) {
+  e?.preventDefault?.();
+  if(authUser?.role!=='administrator')return showToast('Only administrators can enroll professors.','error');
+  uiState.activePage='faculty';renderApp();openTeacherEditor();
 }
 
-function handleRemoveTeacher(username) {
-  if (!confirm(`Remove teacher account "${username}"?`)) return;
-  appState.teachers = appState.teachers.filter(t => t.username !== username);
-  saveState();
-  renderApp();
-  showToast('Teacher account removed.', 'success');
-}
+function handleRemoveTeacher(username) { return toggleTeacherStatus(encodeURIComponent(username)); }
 
 function handleSaveWeights(e) {
   e.preventDefault();
@@ -2386,7 +3153,6 @@ function renderStudentDashboard() {
                            JSON.parse(sessionStorage.getItem(AUTH_KEY) || '{}').studentId || 
                            sessionStorage.getItem('studentId');
 
-  console.log("🔍 Resolved currentStudentId:", currentStudentId);
 
   let student = null;
   if (appState?.students) {
@@ -2406,7 +3172,6 @@ function renderStudentDashboard() {
     }
   }
 
-  console.log("👤 Resolved student profile:", student);
 
   if (!student) return `<div class="p-8 text-center text-xs text-slate-500">Student account not found in database.</div>`;
 
@@ -2530,19 +3295,17 @@ function openTranscriptModal(studentId) {
     return;
   }
 
-  console.log("Opening transcript modal for student ID:", studentId);
   const student = appState.students.find(s => String(s.id) === String(studentId));
   
   if (!student) {
     showToast('Student record not found for ID: ' + studentId, 'error');
-    console.error("Student not found in appState.students:", studentId, appState.students);
     return;
   }
 
   activeTranscriptState = {
     studentId: student.id,
     to: '',
-    passwordMode: 'pin',
+    passwordMode: 'id',
     note: ''
   };
 
@@ -2551,7 +3314,7 @@ function openTranscriptModal(studentId) {
 
 function transcriptEmail(st) {
   const T = activeTranscriptState;
-  const pass = T.passwordMode === 'pin' ? st.parent.pin : st.id, label = T.passwordMode === 'pin' ? 'Parent PIN' : 'School ID';
+  const pass = st.id, label = 'School ID';
   return { pass, label, subject: `Official Report of Grades - ${st.name}`,
     body: `Good day,\n\nAttached is the password-protected report of grades for ${st.name} (${st.section}). To open the PDF document, please use your secure ${label}: ${pass}.\n\n${T.note ? 'Teacher Note: ' + T.note + '\n\n' : ''}*** This is an auto-generated email. DO NOT REPLY TO THIS MESSAGE ***` };
 }
@@ -2592,7 +3355,6 @@ function renderTranscriptModal() {
               <div class="space-y-2">
                 <label class="text-xs font-bold text-slate-700 dark:text-slate-300">PDF Password Protection</label>
                 <div class="grid grid-cols-2 gap-2">
-                  <button type="button" onclick="activeTranscriptState.passwordMode='pin'; renderTranscriptModal();" class="py-2.5 rounded-xl font-bold text-xs border transition-all ${T.passwordMode === 'pin' ? on : off}">Parent PIN (${st.parent.pin})</button>
                   <button type="button" onclick="activeTranscriptState.passwordMode='id'; renderTranscriptModal();" class="py-2.5 rounded-xl font-bold text-xs border transition-all ${T.passwordMode === 'id' ? on : off}">School ID (${st.id})</button>
                 </div>
               </div>
@@ -2651,7 +3413,7 @@ function dispatchTranscriptAndPDF(openMail) {
   if (!window.jspdf) return showToast('jsPDF library failed to load. Check internet connection.', 'error');
 
   const sm = getStudentSummary(st), em = transcriptEmail(st), S = appState.settings;
-  const doc = new window.jspdf.jsPDF({ unit: 'mm', format: 'a4', encryption: { userPassword: em.pass, ownerPassword: 'ua_admin_secure_key_2026', userPermissions: ['print'] } });
+  const doc = new window.jspdf.jsPDF({ unit: 'mm', format: 'a4', encryption: { userPassword: em.pass, ownerPassword: em.pass, userPermissions: ['print'] } });
   const BLUE = [0, 43, 102], GOLD = [245, 166, 35], GRAY = [100, 116, 139], INK = [30, 41, 59];
   const g = v => (v === null || v === undefined || v === '' || isNaN(Number(v))) ? '-' : Number(v).toFixed(1);
 
@@ -2875,7 +3637,7 @@ function setStudentSubject(id) {
 
 function getStudentClassData(student) {
   const term = uiState.studentTerm || 'p';
-  const subjects = appState.subjects.filter(s => s.course === student.course);
+  const subjects = getStudentSubjects(student);
   const picked = subjects.find(s => s.id === uiState.studentSubject) || subjects[0];
   const subjectId = picked ? picked.id : null;
 
@@ -3034,11 +3796,95 @@ window.addEventListener('resize', () => {
   gradeCanvasResizeTimer = setTimeout(() => { drawGradeCanvas(); drawCompCanvas(); }, 150);
 });
 
+function renderPasswordRecoveryPage() {
+  if (recoveryLinkError || !recoveryAccessToken) {
+    return `
+      <main class="min-h-screen flex items-center justify-center p-6">
+        <section class="glass-panel w-full max-w-md p-8 rounded-3xl space-y-4 text-center">
+          <h1 class="text-2xl font-black text-slate-800 dark:text-slate-100">Reset link unavailable</h1>
+          <p class="text-sm text-slate-600 dark:text-slate-300">This password reset link is invalid or has expired. Ask your administrator to send a new one.</p>
+          <button type="button" onclick="returnFromPasswordRecovery()" class="w-full py-3 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-bold">Return to sign in</button>
+        </section>
+      </main>`;
+  }
+
+  return `
+    <main class="min-h-screen flex items-center justify-center p-6">
+      <section class="glass-panel w-full max-w-md p-8 rounded-3xl space-y-5">
+        <div class="text-center space-y-2">
+          <h1 class="text-2xl font-black text-slate-800 dark:text-slate-100">Choose a new password</h1>
+          <p class="text-sm text-slate-600 dark:text-slate-300">Enter a new password for your student account. Use at least 8 characters.</p>
+        </div>
+        <form class="space-y-4" onsubmit="handlePasswordRecoverySubmit(event)">
+          <label class="block space-y-1 text-sm font-bold text-slate-700 dark:text-slate-200">
+            New password
+            <input id="recoveryPassword" type="password" minlength="8" maxlength="256" autocomplete="new-password" required class="w-full px-4 py-3 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white" />
+          </label>
+          <label class="block space-y-1 text-sm font-bold text-slate-700 dark:text-slate-200">
+            Confirm new password
+            <input id="recoveryPasswordConfirm" type="password" minlength="8" maxlength="256" autocomplete="new-password" required class="w-full px-4 py-3 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white" />
+          </label>
+          <button type="submit" class="w-full py-3 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-bold">Update password</button>
+        </form>
+      </section>
+    </main>`;
+}
+
+async function handlePasswordRecoverySubmit(event) {
+  event.preventDefault();
+  const password = document.getElementById('recoveryPassword')?.value || '';
+  const confirmation = document.getElementById('recoveryPasswordConfirm')?.value || '';
+  if (password.length < 8 || password.length > 256) {
+    showToast('Choose a password between 8 and 256 characters.', 'error');
+    return;
+  }
+  if (password !== confirmation) {
+    showToast('The passwords do not match.', 'error');
+    return;
+  }
+  if (!recoveryAccessToken) {
+    recoveryMode = true;
+    recoveryLinkError = 'missing recovery token';
+    renderApp();
+    return;
+  }
+
+  try {
+    const response = await fetch('/api/auth/update-password', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${recoveryAccessToken}`
+      },
+      body: JSON.stringify({ password })
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.error || 'The password could not be updated.');
+    recoveryMode = false;
+    recoveryAccessToken = '';
+    recoveryLinkError = '';
+    setAuth(null);
+    renderApp();
+    showToast('Password updated. You can now sign in with your new password.', 'success');
+  } catch (error) {
+    showToast(error.message || 'The password could not be updated.', 'error');
+  }
+}
+
+function returnFromPasswordRecovery() {
+  recoveryMode = false;
+  recoveryAccessToken = '';
+  recoveryLinkError = '';
+  renderApp();
+}
+
 function renderApp() {
   const root = document.getElementById('app');
   if (!root) return;
 
-  if (!authUser) {
+  if (recoveryMode) {
+    root.innerHTML = renderPasswordRecoveryPage();
+  } else if (!authUser) {
     root.innerHTML = renderLoginPage();
   } else {
     root.innerHTML = renderMainLayout();
@@ -3066,9 +3912,13 @@ document.addEventListener('keydown', e => {
 
 document.addEventListener('DOMContentLoaded', () => {
   (async () => {
+    if (recoveryMode) {
+      renderApp();
+      return;
+    }
     await initializeAppFromSupabase();
     recomputeAllTermGrades();
-    saveState();
+    saveState(false);
     renderApp();
   })();
 });
