@@ -132,10 +132,20 @@ async function initializeAppFromSupabase() {
                 ['settings'], ['subjects'], ['courses'], ['sections'], ['classwork'],
                 ['teachers'], ['students'], ['grades'], ['log']
               ];
-        const loaded = await Promise.all(tables.map(async ([tableName, recordId]) => [
-            tableName,
-            await loadTableFromSupabase(tableName, recordId)
-        ]));
+        const loaded = await Promise.all(tables.map(async ([tableName, recordId]) => {
+            try {
+                return [tableName, await loadTableFromSupabase(tableName, recordId)];
+            } catch (err) {
+                // Students may not have a grades row until their first grade is
+                // entered. Treat that as an empty gradebook, not a missing
+                // student account or an expired session.
+                if (authUser?.role === 'student' && tableName === 'grades' && err.statusCode === 404) {
+                    return [tableName, []];
+                }
+                err.tableName = tableName;
+                throw err;
+            }
+        }));
 
         for (const [tableName, rows] of loaded) {
             if (!rows) continue;
@@ -156,7 +166,7 @@ async function initializeAppFromSupabase() {
     } catch (err) {
         console.error("Error loading app state from Supabase:", err);
         if (err.statusCode === 401) setAuth(null);
-        if (authUser?.role === 'student' && err.statusCode === 404) {
+        if (authUser?.role === 'student' && err.tableName === 'students' && err.statusCode === 404) {
             setAuth(null);
             showToast(
                 'Your sign-in is valid, but your student record was not found. Ask an administrator to restore your student record using the same student ID and email.',
