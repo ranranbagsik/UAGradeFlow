@@ -78,6 +78,19 @@ function sendJson(response, statusCode, payload) {
 }
 
 function readJsonBody(request) {
+  // Vercel's Node.js functions parse JSON bodies before invoking the handler.
+  // The local HTTP server does not, so it continues through the stream path below.
+  if (Object.prototype.hasOwnProperty.call(request, 'body')) {
+    try {
+      if (typeof request.body === 'string') return Promise.resolve(JSON.parse(request.body));
+      if (request.body !== undefined) return Promise.resolve(request.body);
+    } catch {
+      return Promise.reject(Object.assign(new Error('Request body must be valid JSON.'), {
+        statusCode: 400
+      }));
+    }
+  }
+
   return new Promise((resolve, reject) => {
     let body = '';
     let size = 0;
