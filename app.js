@@ -1,5 +1,6 @@
 const SUPABASE_API = '/api/tables';
 const AUTH_SESSION_KEY = 'ua_gradeflow_v6_session';
+const STUDENT_PRIVACY_CONSENT_PREFIX = 'ua_gradeflow_student_privacy_v1:';
 let settingsRecordId = null;
 let recoveryMode = false;
 let recoveryAccessToken = '';
@@ -122,6 +123,10 @@ async function initializeAppFromSupabase() {
         // only a cache and can be edited by the browser user.
         authUser = verifiedSession.user;
         sessionStorage.setItem(AUTH_KEY, JSON.stringify(authUser));
+        if (authUser.role === 'student' && !hasStudentPrivacyConsent(authUser)) {
+            renderApp();
+            return true;
+        }
         const studentId = authUser?.studentId || '';
         const tables = authUser?.role === 'student'
             ? [
@@ -474,6 +479,20 @@ function getAuthSession() {
   }
 }
 
+function studentPrivacyConsentKey(user = authUser) {
+  const studentId = user?.studentId || user?.username || '';
+  return `${STUDENT_PRIVACY_CONSENT_PREFIX}${encodeURIComponent(studentId)}`;
+}
+
+function hasStudentPrivacyConsent(user = authUser) {
+  try {
+    return Boolean(user?.studentId || user?.username) &&
+      sessionStorage.getItem(studentPrivacyConsentKey(user)) === 'accepted';
+  } catch {
+    return false;
+  }
+}
+
 function setAuth(user, session) {
   authUser = user;
   if (user) {
@@ -488,6 +507,10 @@ function setAuth(user, session) {
     sessionStorage.removeItem(AUTH_KEY);
     sessionStorage.removeItem(AUTH_SESSION_KEY);
     sessionStorage.removeItem('studentId');
+    for (let index = sessionStorage.length - 1; index >= 0; index -= 1) {
+      const key = sessionStorage.key(index);
+      if (key?.startsWith(STUDENT_PRIVACY_CONSENT_PREFIX)) sessionStorage.removeItem(key);
+    }
   }
   renderApp();
 }
@@ -1198,6 +1221,7 @@ async function loginWithBackend(identifier, password) {
     });
     const initialized = await initializeAppFromSupabase();
     if (!initialized) return;
+    if (result.user.role === 'student' && !hasStudentPrivacyConsent(result.user)) return;
     showToast(`Welcome back, ${result.user.name}!`, 'success');
   } catch (error) {
     showToast(error.message || 'Unable to sign in.', 'error');
@@ -3928,6 +3952,54 @@ function returnFromPasswordRecovery() {
   renderApp();
 }
 
+function renderStudentPrivacyAcknowledgment() {
+  return `
+    <main class="min-h-screen flex items-center justify-center p-4 sm:p-6 bg-slate-950 text-slate-100">
+      <section role="dialog" aria-modal="true" aria-labelledby="studentPrivacyTitle" class="glass-panel w-full max-w-xl p-6 sm:p-8 rounded-3xl space-y-5 border border-white/10">
+        <div>
+          <p class="text-xs font-bold uppercase tracking-widest text-amber-400">GradeFlow Student Portal</p>
+          <h1 id="studentPrivacyTitle" class="mt-2 text-2xl font-black">Student Privacy &amp; Responsible Use</h1>
+          <p class="mt-3 text-sm text-slate-300">Your account can display your academic information and grades. Please use it carefully:</p>
+        </div>
+        <ul class="space-y-2 text-sm text-slate-300 list-disc pl-5">
+          <li>Access only your own student account and academic records.</li>
+          <li>Keep your password private, and sign out when using a shared device.</li>
+          <li>Do not copy, share, or attempt to access another student’s records.</li>
+          <li>Contact your teacher or school administrator if you notice incorrect or exposed information.</li>
+        </ul>
+        <label class="flex items-start gap-3 rounded-xl border border-slate-700 bg-slate-900/70 p-4 text-sm text-slate-200">
+          <input id="studentPrivacyConsent" type="checkbox" onchange="document.getElementById('studentPrivacyContinue').disabled = !this.checked" class="mt-1 h-4 w-4 shrink-0 accent-amber-500" />
+          <span>I have read and agree to use the GradeFlow student portal responsibly and access only my own academic information.</span>
+        </label>
+        <div class="flex flex-col-reverse sm:flex-row sm:justify-end gap-3">
+          <button type="button" onclick="handleLogout()" class="px-5 py-3 rounded-xl border border-slate-600 text-slate-200 text-sm font-bold hover:bg-slate-800">Log Out</button>
+          <button id="studentPrivacyContinue" type="button" disabled onclick="acceptStudentPrivacyAcknowledgment()" class="px-5 py-3 rounded-xl bg-amber-500 text-slate-950 text-sm font-bold hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-40">Agree and Continue</button>
+        </div>
+        <p class="text-center text-[11px] text-slate-500">You may be asked to acknowledge this notice again after signing out.</p>
+      </section>
+    </main>`;
+}
+
+async function acceptStudentPrivacyAcknowledgment() {
+  const checkbox = document.getElementById('studentPrivacyConsent');
+  if (!authUser || authUser.role !== 'student' || !checkbox?.checked) return;
+
+  try {
+    sessionStorage.setItem(studentPrivacyConsentKey(), 'accepted');
+  } catch {
+    showToast('Your browser could not save the acknowledgment. Enable session storage and try again.', 'error');
+    return;
+  }
+
+  const loaded = await initializeAppFromSupabase();
+  if (!loaded) {
+    try { sessionStorage.removeItem(studentPrivacyConsentKey()); } catch {}
+    renderApp();
+    return;
+  }
+  showToast('Thank you. Your student portal is ready.', 'success');
+}
+
 function renderApp() {
   const root = document.getElementById('app');
   if (!root) return;
@@ -3936,6 +4008,8 @@ function renderApp() {
     root.innerHTML = renderPasswordRecoveryPage();
   } else if (!authUser) {
     root.innerHTML = renderLoginPage();
+  } else if (authUser.role === 'student' && !hasStudentPrivacyConsent()) {
+    root.innerHTML = renderStudentPrivacyAcknowledgment();
   } else {
     root.innerHTML = renderMainLayout();
     drawGradeCanvas();
