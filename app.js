@@ -1577,7 +1577,11 @@ function renderGradeEntryPage() {
 
   // ---------- view bodies ----------
   const viewBody = () => {
-    if (!activeSub) return emptyBox('Please select a valid subject.');
+    if (!activeSub) {
+      return emptyBox(authUser?.role === 'teacher'
+        ? `No active subjects are assigned to your account for section <b>${escapeHtml(uiState.entryFilter.section || 'selected section')}</b>. Ask an administrator to assign the correct subject and section in Faculty Management.`
+        : 'No active subjects match this section. Check the section course, year level, and semester.');
+    }
     if (sectionStudents.length === 0) {
       return emptyBox(`No students found in section <b>${uiState.entryFilter.section}</b> matching your search.`);
     }
@@ -1827,8 +1831,10 @@ function renderGradeEntryPage() {
 
           <div class="space-y-1">
             <label class="text-xs font-bold text-slate-600 dark:text-slate-400">Subject</label>
-            <select onchange="updateEntrySubject(this.value)" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-800 dark:text-slate-200">
-              ${courseSubjects.map(sub => `<option value="${sub.id}" ${uiState.entryFilter.subject === sub.id ? 'selected' : ''}>${sub.code} - ${sub.title} (${sub.type.toUpperCase()})</option>`).join('')}
+            <select onchange="updateEntrySubject(this.value)" ${courseSubjects.length ? '' : 'disabled'} class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-800 dark:text-slate-200 disabled:opacity-60">
+              ${courseSubjects.length
+                ? courseSubjects.map(sub => `<option value="${sub.id}" ${uiState.entryFilter.subject === sub.id ? 'selected' : ''}>${sub.code} - ${sub.title} (${sub.type.toUpperCase()})</option>`).join('')
+                : '<option value="" selected>No active subjects assigned</option>'}
             </select>
           </div>
         </div>
