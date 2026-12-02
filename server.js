@@ -36,6 +36,42 @@ const PUBLIC_FILES = new Map([
 const MAX_BODY_BYTES = 1024 * 1024;
 const projectDirectory = __dirname;
 const ALLOWED_ROLES = ['administrator', 'teacher', 'student'];
+const LOGIN_ACCOUNT_LIMIT = 10;
+const LOGIN_IP_LIMIT = 100;
+const LOGIN_WINDOW_SECONDS = 15 * 60;
+const TRUST_PROXY_IP_HEADERS = process.env.TRUST_PROXY_IP_HEADERS === 'true';
+
+function loginLimitHash(value) {
+  return crypto.createHmac('sha256', SUPABASE_SERVICE_ROLE_KEY || 'unconfigured')
+    .update(String(value))
+    .digest('hex');
+}
+
+async function callLoginLimitRpc(name, body) {
+  requireServiceRole();
+  const response = await fetch(new URL(`/rest/v1/rpc/${name}`, SUPABASE_URL), {
+    method: 'POST',
+    headers: {
+      apikey: SUPABASE_SERVICE_ROLE_KEY,
+      Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(body)
+  });
+  if (!response.ok) {
+    console.error(`Login protection RPC failed (HTTP ${response.status}).`);
+    throw Object.assign(new Error('Login protection is temporarily unavailable.'), { statusCode: 503 });
+  }
+  return response.status === 204 ? null : response.json();
+}
+
+function requestClientIp(request) {
+  const headers = request.headers || {};
+  const forwarded = String(headers['x-forwarded-for'] || '').split(',')[0].trim();
+  const proxyIp = String(headers['x-real-ip'] || '').trim() || forwarded;
+  const candidate = (TRUST_PROXY_IP_HEADERS && proxyIp) || request.socket?.remoteAddress || 'unknown';
+  return candidate.slice(0, 128);
+}
 
 if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
   startupConfigurationErrors.push('Missing Supabase configuration. Set SUPABASE_URL and SUPABASE_ANON_KEY.');
@@ -861,6 +897,23 @@ async function handleAuthRequest(request, response, url) {
       return;
     }
 
+    // Shared Supabase-backed counters apply across Node and Vercel instances.
+    // They are incremented before profile lookup to avoid identifier probing.
+    const accountHash = loginLimitHash(`account:${identifier}`);
+    const ipHash = loginLimitHash(`ip:${requestClientIp(request)}`);
+    const permitted = await callLoginLimitRpc('check_login_rate_limit', {
+      p_account_hash: accountHash,
+      p_ip_hash: ipHash,
+      p_account_max_attempts: LOGIN_ACCOUNT_LIMIT,
+      p_ip_max_attempts: LOGIN_IP_LIMIT,
+      p_window_seconds: LOGIN_WINDOW_SECONDS
+    });
+    if (permitted !== true && permitted !== 'true') {
+      response.writeHead(429, { 'Retry-After': String(LOGIN_WINDOW_SECONDS), 'Cache-Control': 'no-store' });
+      response.end(JSON.stringify({ error: 'Too many login attempts. Please try again later.' }));
+      return;
+    }
+
     let profile = await findProfile(identifier);
     if (!profile && identifier.includes('@')) profile = await findProfileByPendingTeacherEmail(identifier);
 
@@ -932,6 +985,10 @@ async function handleAuthRequest(request, response, url) {
       profile = await syncVerifiedTeacherEmail(profile, authData.user);
       await requireActiveTeacher(profile.username);
     }
+
+    // A successful authentication clears only the account counter. The shared
+    // IP counter remains, limiting distributed username rotation from one IP.
+    await callLoginLimitRpc('clear_login_rate_limit', { p_account_hash: accountHash });
 
     const sessionProfile = getSessionProfile(authData.user);
 

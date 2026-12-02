@@ -1,42 +1,45 @@
-# UAGradeFlow Security and Reliability Review
+# UAGradeFlow security and production-readiness review
 
-**Updated:** 2026-11-30  
-**Scope:** Source, configuration examples, tests, and checked-in Supabase migrations. The live database and deployment configuration were not available for inspection.
+**Updated:** 2026-12-02
 
-## Confirmed changes in this workspace
+**Scope:** Checked-in source, migrations, tests, package configuration, and Vercel adapter. The live Supabase project and Vercel settings were not accessible in this workspace.
 
-- API calls now reject teacher writes to settings, curriculum structure, teacher records, and logs. The log is administrator-only. Teachers retain table-level access to classwork, student records, and grades.
-- The Supabase migration applies the same administrator-only restrictions to settings, subjects, courses, sections, and logs.
-- The frontend now replaces its cached role and identity with the profile returned by `/api/auth/me` after server verification.
-- The settings sync now supports the verified live schema where `settings.id` is an integer identity: it reuses the existing row ID, or omits the ID on first insert so PostgreSQL generates it. The old `default` URL is handled as a compatibility sentinel by the server.
-- Teacher state synchronization now skips administrator-only tables so a settings permission denial does not prevent grade and classwork saves.
-- Student account deletion now uses an administrator-only server route that verifies the profile/Auth identity, then removes grade and student rows, the profile, and the linked Auth user. The UI no longer reports a local-only deletion as complete.
-- Student password reset now uses an administrator-only request endpoint to ask Supabase Auth to email a recovery link. The recovery page accepts the short-lived token from the URL fragment, removes it from the address bar, and forwards a new password to Supabase Auth without storing it in app state.
-- Student login no longer trims the password, so valid passwords containing leading or trailing spaces remain intact.
-- Auth tests now mock profile lookup and the Auth password grant. They cover normalized email and username lookup, invalid credentials, missing input, UUID mismatches, and invalid or mismatched roles.
-- The `.env.example` now identifies the service-role key as server-only and required for profile lookup/account provisioning. It contains a placeholder only.
-- Supabase table errors log the HTTP method, allowlisted table, HTTP status, and PostgreSQL/PostgREST code without printing the full response body.
+## Verified implementation
 
-## Findings and remaining limitations
+- Login uses Supabase Auth password grant and validates the Auth UUID, email, and trusted `app_metadata.role` against the server-read profile.
+- Login now calls a shared PostgreSQL rate-limit function before profile lookup. The proposed migration stores keyed SHA-256 identifier/IP digests and enforces 10 attempts per account and 100 per IP per 15-minute window, returning 429. RPC failures stop login with 503. Existing Auth generic failure messages are retained.
+- `teachers.data.assignments` already stores subject/section offerings with academic year, semester, and status. The 2026-12-01 migration uses that structure in assignment helper functions and limits teacher section, classwork, and student access.
+- A 2026-12-02 migration adds a database trigger for required active assignment fields and duplicate tuple prevention without creating a second assignment source of truth. Its preflight must be reviewed against the live records.
+- The server checks teacher assignment membership before returning or writing grade subject keys. Grade writes are made through a service-role request after the server merges authorized keys.
+- The current RLS policy for `grades` is administrator-only; the server's service-role path bypasses RLS. That is a trust boundary, not evidence of teacher grade RLS isolation.
+- A new profile migration creates `profiles` if missing, checks the expected UUID/text columns, adds case-insensitive email/username uniqueness, an Auth foreign key and role constraint, enables RLS, allows owner/trusted-admin reads, and revokes client writes.
+- A local interactive provisioning script creates an Auth administrator with trusted app metadata and a matching UUID profile. It rejects profile collisions and does not promote or overwrite an existing account.
+- `api/index.js` and `vercel.json` route requests through the shared server request handler as a Vercel Node function. The `server.js` listener is for local or conventional Node hosting.
+- GitHub Actions runs install, syntax checks, and the existing test suite on pushes and pull requests to `main`.
 
-| Severity | File / area | Finding | Status |
-|---|---|---|---|
-| High | Supabase `settings` table | The supplied live schema shows `id` is an integer identity column, while the original client used the string `default`. This caused the reported `22P02` error. | Fixed in the application: the server resolves the existing row or lets PostgreSQL generate the ID, then returns that ID to the client. Automated tests cover both update and initial insert paths. Live Supabase verification is still required. |
-| High | Teacher access to academic tables | There is no teacher-to-section or teacher-to-subject assignment model. Teachers can still read and manage all records allowed by the student, grade, and classwork table policies. | Role-level access is retained to avoid breaking teacher workflows. Per-assignment restrictions require an agreed assignment schema and migration. |
-| High | `profiles` and manually created Auth users | The checked-in migrations do not create or populate `public.profiles`. Login requires a matching profile row and trusted `app_metadata.role`; manually adding an Auth user alone is insufficient. | Live profile schema and account setup steps need confirmation. Never use editable `user_metadata.role` for authorization. |
-| Medium | Data synchronization | General local-state reconciliation still does not issue deletes for every removed row type. | Student account deletion now has an explicit server endpoint. Other entity deletions are not automatically reconciled because broad reconciliation could erase shared records. |
-| Medium | Deployment | The project has a traditional Node HTTP listener and no Vercel function configuration in the inspected directory. | Vercel API deployment is not verified and may require adapting routes to Vercel Functions or choosing a Node server host. |
-| Medium | Password reset deployment configuration | Recovery links redirect to `APP_BASE_URL` (defaults to local development origin). | Set `APP_BASE_URL` to the deployed HTTPS origin and add that exact root URL to Supabase Auth's allowed redirect URLs before using reset emails in production. |
-| Low | `index.html` | Third-party libraries are loaded from CDN URLs without Subresource Integrity. | Existing scripts and versions are pinned where applicable; verified integrity hashes or local bundling remain a hardening task. |
+## Security and verification boundaries
 
-## Database error diagnosis
+| Area | Status | Limitation / next action |
+| --- | --- | --- |
+| Profiles foundation | Implemented; not applied to live database | Run the schema diagnostic, inspect current profile rows and policies, then have the database owner approve and apply migrations. |
+| Administrator provisioning | Implemented; not run against Supabase | Apply the profile migration and run locally with a verified admin email/username and hidden password prompt. Sign in afterward. |
+| Teaching assignment | Existing JSON assignment model retained; integrity migration added | No duplicate relational table was introduced. The server and SQL helper use the existing model. Migration preflight and trigger have not been run against live data. |
+| Teacher/student RLS | Migration present; not live-tested | Use role JWT clients in a separate Supabase project and test SELECT/INSERT/UPDATE/DELETE. Existing schema uses JSONB rows. |
+| Teacher grades | Server-side assignment checks present; database-only isolation incomplete | Grade rows hold all subject values in one JSONB object. RLS cannot redact unrelated subject keys. Do not grant direct teacher table reads until the schema or a constrained database RPC supports subject-level isolation. |
+| Login rate limit | Shared PostgreSQL implementation added; mocked response test added | Apply migration, test parallel requests, 429 recovery after 15 minutes, shared-IP behavior, and successful account counter reset on an isolated database. No live database was available. |
+| Deployment | Repository wiring supports Vercel static files and Node function | The live project configuration, current domain, and successful deployment were not inspected. Verify in a Vercel preview. |
+| CI | Workflow added | Workflow has not run from this workspace. Node/npm were not installed in the available shell. |
+| Automated tests | Existing tests plus rate-limit mock case | JavaScript syntax was checked. The standard Node test command could not run because `node` and `npm` are unavailable in the shell. No live RLS tests were run. |
+| Privacy readiness | Technical risks documented in README | This is not a legal compliance certification. Institutional privacy, retention, breach, vendor, and data-subject processes require the authorized privacy officer/system owner. |
 
-The frontend originally sent the `settings` table with path ID `default`, and the API converted that to an integer-column upsert. The supplied schema confirms `settings.id` is integer with a sequence default. The server now treats `default` only as a compatibility marker: it selects the existing settings row and updates using its integer ID, or inserts without an ID and returns the generated ID. The frontend caches that ID for later updates. No schema migration is required for this fix.
+## Database migration caution
 
-## RLS and authorization notes
+The migrations alter authorization policies and introduce a `profiles` foreign key. Existing profiles with duplicate normalized email/username values, invalid roles, missing Auth users, or incompatible columns cause migration failure rather than being rewritten. Review `supabase/diagnostics/inspect_schema.sql`, take an approved backup, inspect existing policies, and apply only in a controlled environment before production.
 
-The new migration narrows configuration and audit-log writes to administrators. It leaves teacher access to students, grades, and classwork intact because the application has no assignment table or ownership columns to enforce teacher scoping. Students remain restricted to records whose row ID matches their trusted student-number claim by the existing policies. Confirm the claims and actual table IDs match before applying migrations.
+The new rate-limit migration is a login dependency: until it is installed, login returns a generic server failure (503). This is fail-closed behavior. The rate-limit table holds hashed IP/account keys and currently has no scheduled cleanup task; the database owner should set a retention/cleanup policy and monitor table growth.
 
-## Verification boundary
+## Privacy and operations
 
-The automated tests use mocked Supabase responses. Passing tests establish local request behavior only; they do not verify the live schema, policies, Auth users, credentials, RLS, Vercel deployment, or database CRUD. Those checks require the diagnostic output and a controlled test account in the intended Supabase project.
+Potential personal data includes student names/numbers, email/contact details, enrollment, course/section, attendance/classwork, grades, faculty contact/employment details, and Auth/session identifiers. Use synthetic records for development and tests. Never put student data, passwords, access tokens, or service-role keys in source, logs, screenshots, or issue reports.
+
+Before real student records are used, the institution should confirm purpose and lawful basis, minimum required fields, retention and disposal schedule, access review, encryption and backup controls, recovery process, audit logging, incident response, vendor/data-processing terms, privacy notice, and data-subject request handling. Retention periods must come from institutional policy, not this review.

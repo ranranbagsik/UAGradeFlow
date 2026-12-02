@@ -33,6 +33,13 @@ async function postLogin(body, options = {}) {
     const parsedUrl = new URL(String(url));
     requests.push({ url: parsedUrl, options: requestOptions });
 
+    if (parsedUrl.pathname === '/rest/v1/rpc/check_login_rate_limit') {
+      return { ok: true, status: 200, async json() { return options.rateLimitAllowed === false ? false : true; } };
+    }
+    if (parsedUrl.pathname === '/rest/v1/rpc/clear_login_rate_limit') {
+      return { ok: true, status: 204, async json() { return null; } };
+    }
+
     if (parsedUrl.pathname === '/rest/v1/profiles') {
       const field = parsedUrl.searchParams.has('email') ? 'email' : 'username';
       const value = parsedUrl.searchParams.get(field)?.replace(/^eq\./, '');
@@ -102,14 +109,16 @@ test('username login resolves the profile email and authenticates with Supabase 
   assert.equal(result.body.user.role, 'teacher');
   assert.equal(result.body.user.username, 'jane');
   assert.equal(result.body.access_token, 'test-access-token');
-  assert.equal(result.requests.length, 4);
-  assert.equal(result.requests[0].url.searchParams.get('username'), 'eq.jane');
+  assert.equal(result.requests.length, 6);
+  const profileLookup = result.requests.find(call => call.url.pathname === '/rest/v1/profiles');
+  assert.equal(profileLookup.url.searchParams.get('username'), 'eq.jane');
 });
 
 test('email login looks up the profile by normalized email', async () => {
   const result = await postLogin({ identifier: ' JANE@EXAMPLE.COM ', password: 'correct-password' });
   assert.equal(result.statusCode, 200);
-  assert.equal(result.requests[0].url.searchParams.get('email'), 'eq.jane@example.com');
+  const profileLookup = result.requests.find(call => call.url.pathname === '/rest/v1/profiles');
+  assert.equal(profileLookup.url.searchParams.get('email'), 'eq.jane@example.com');
 });
 
 test('missing username or password is rejected before database access', async () => {
@@ -125,7 +134,18 @@ test('unknown profile is rejected without attempting password authentication', a
   );
   assert.equal(result.statusCode, 401);
   assert.deepEqual(result.body, { error: 'Invalid username/email or password.' });
+  assert.equal(result.requests.length, 2);
+});
+
+test('login rate limit rejects requests before profile lookup', async () => {
+  const result = await postLogin(
+    { identifier: 'jane', password: 'wrong-password' },
+    { rateLimitAllowed: false }
+  );
+  assert.equal(result.statusCode, 429);
+  assert.equal(result.body.error, 'Too many login attempts. Please try again later.');
   assert.equal(result.requests.length, 1);
+  assert.equal(result.requests[0].url.pathname, '/rest/v1/rpc/check_login_rate_limit');
 });
 
 test('invalid Supabase password is rejected', async () => {
