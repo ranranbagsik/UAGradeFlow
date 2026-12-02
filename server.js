@@ -942,7 +942,8 @@ async function handleAuthRequest(request, response, url) {
         role: sessionProfile.role,
         studentId: sessionProfile.studentId,
         name: sessionProfile.name,
-        username: profile.username
+        username: profile.username,
+        email: authData.user.email || profile.email || ''
       }
     });
 
@@ -980,7 +981,8 @@ async function handleAuthRequest(request, response, url) {
     sendJson(response, 200, {
       user: {
         ...sessionProfile,
-        username: profile.username
+        username: profile.username,
+        email: user.email || profile.email || ''
       }
     });
     return;

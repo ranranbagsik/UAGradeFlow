@@ -3378,7 +3378,9 @@ function openTranscriptModal(studentId) {
 
   activeTranscriptState = {
     studentId: student.id,
-    to: '',
+    to: authUser?.role === 'teacher'
+      ? String(authUser.email || appState.teachers.find(item => (item.username || item.id) === authUser.username)?.email || '').trim()
+      : '',
     passwordMode: 'id',
     note: ''
   };
@@ -3423,8 +3425,8 @@ function renderTranscriptModal() {
           <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
             <div class="space-y-4">
               <div class="space-y-1">
-                <label class="text-xs font-bold text-slate-700 dark:text-slate-300">Send to (your own email entry)</label>
-                <input type="email" id="modalTo" value="${(T.to || '').replace(/"/g, '&quot;')}" oninput="activeTranscriptState.to = this.value.trim(); refreshEmailPreview()" placeholder="type recipient email, e.g. parent@gmail.com" class="${inp}" />
+                <label class="text-xs font-bold text-slate-700 dark:text-slate-300">Recipient email${authUser?.role === 'teacher' ? ' (defaults to your faculty email)' : ''}</label>
+                <input type="email" id="modalTo" value="${(T.to || '').replace(/"/g, '&quot;')}" oninput="activeTranscriptState.to = this.value.trim(); refreshEmailPreview()" placeholder="Enter recipient email" class="${inp}" />
               </div>
               <div class="space-y-2">
                 <label class="text-xs font-bold text-slate-700 dark:text-slate-300">PDF Password Protection</label>
