@@ -1067,6 +1067,9 @@ function renderLoginPage() {
                 </button>
               </div>
               <p class="text-[10px] text-slate-500 dark:text-slate-400">Your password is provided by your teacher.</p>
+              <div class="flex justify-end">
+                <button type="button" onclick="requestStudentPasswordReset()" class="text-[11px] font-bold text-brand-600 hover:text-brand-500 dark:text-amber-400 dark:hover:text-amber-300">Forgot password?</button>
+              </div>
             </div>
             <button type="submit" class="w-full py-3 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-bold text-sm shadow-lg shadow-brand-500/30 transition-all">
               Access Student Portal
@@ -1149,6 +1152,27 @@ function handleStudentLogin(e) {
   const number = document.getElementById('sLoginNumber').value.trim();
   const pass = document.getElementById('sLoginPass').value;
   loginWithBackend(number, pass);
+}
+
+async function requestStudentPasswordReset() {
+  const studentId = document.getElementById('sLoginNumber')?.value.trim() || '';
+  if (!/^\d{10}$/.test(studentId)) {
+    showToast('Enter your 10-digit student number first.', 'error');
+    return;
+  }
+
+  try {
+    const response = await fetch('/api/auth/forgot-student-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ studentId })
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.error || 'The password reset request could not be completed.');
+    showToast(result.message || 'If a matching student account exists, a reset link will be sent to the registered email.', 'success');
+  } catch (error) {
+    showToast(error.message || 'The password reset request could not be completed.', 'error');
+  }
 }
 
 async function loginWithBackend(identifier, password) {

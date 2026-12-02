@@ -1008,6 +1008,71 @@ async function handleAuthRequest(request, response, url) {
     return;
   }
 
+  // Public student password recovery. The response is deliberately identical
+  // for matching and non-matching accounts to avoid account enumeration.
+  if (
+    url.pathname === '/api/auth/forgot-student-password' &&
+    request.method === 'POST'
+  ) {
+    requireServiceRole();
+    const body = await readJsonBody(request);
+    const studentId = String(body.studentId || '').trim();
+    if (!/^\d{10}$/.test(studentId)) {
+      sendJson(response, 400, { error: 'Enter a valid 10-digit student number.' });
+      return;
+    }
+
+    const profile = await findProfile(studentId);
+    if (profile && String(profile.role || '').toLowerCase() === 'student') {
+      let authUser = null;
+      try {
+        authUser = await getAuthUserById(profile.id);
+      } catch {
+        // Keep this public endpoint's response the same for unknown accounts
+        // and accounts that cannot be verified right now.
+      }
+      const metadata = authUser?.app_metadata || {};
+      const matchesStudent =
+        authUser &&
+        String(authUser.email || '').toLowerCase() === String(profile.email || '').toLowerCase() &&
+        String(metadata.role || '').toLowerCase() === 'student' &&
+        String(metadata.username || '') === studentId &&
+        String(metadata.student_number || '') === studentId;
+
+      if (matchesStudent) {
+        const recoveryUrl = new URL('/auth/v1/recover', SUPABASE_URL);
+        recoveryUrl.searchParams.set('redirect_to', PASSWORD_RESET_REDIRECT);
+        const recoveryResponse = await fetch(recoveryUrl, {
+          method: 'POST',
+          headers: {
+            apikey: SUPABASE_ANON_KEY,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ email: profile.email })
+        });
+
+        if (!recoveryResponse.ok) {
+          const details = await recoveryResponse.text();
+          let code = 'unknown';
+          try { code = JSON.parse(details).code || code; } catch {}
+          console.error(`Supabase student password recovery request failed (HTTP ${recoveryResponse.status}, code ${code}).`);
+          sendJson(response, recoveryResponse.status === 429 ? 429 : 502, {
+            error: recoveryResponse.status === 429
+              ? 'Too many reset requests. Please wait before trying again.'
+              : 'The password reset email could not be sent. Please contact an administrator.'
+          });
+          return;
+        }
+      }
+    }
+
+    sendJson(response, 200, {
+      success: true,
+      message: 'If a matching student account exists, a reset link will be sent to the registered email.'
+    });
+    return;
+  }
+
   // Administrator-triggered student password recovery. Supabase sends the
   // recovery email; the application never handles or stores the current password.
   if (
