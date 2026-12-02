@@ -1554,11 +1554,14 @@ function renderGradeEntryPage() {
   const view = uiState.entryFilter.view || 'summary';
   const termLabel = (TERMS.find(t => t.key === term) || TERMS[0]).label;
   const w = getWeights();
-  const sectionStudents = appState.students.filter(s => s.section === uiState.entryFilter.section && (
-    !uiState.entryFilter.search ||
-    s.name.toLowerCase().includes(uiState.entryFilter.search.toLowerCase()) ||
-    s.id.includes(uiState.entryFilter.search)
-  ));
+  const studentSearch = String(uiState.entryFilter.search || '').trim().toLowerCase();
+  const sectionStudents = appState.students.filter(s => {
+    if (s.section !== uiState.entryFilter.section) return false;
+    if (!studentSearch) return true;
+    const name = String(s.name || '').toLowerCase();
+    const id = String(s.id ?? s.studentId ?? '').toLowerCase();
+    return name.includes(studentSearch) || id.includes(studentSearch);
+  });
   const cw = activeSub ? getClassWork(uiState.entryFilter.section, activeSub.id, term, false) : null;
 
   const VIEWS = [
@@ -1849,7 +1852,7 @@ function renderGradeEntryPage() {
               </div>
             </div>
             <div class="w-full sm:w-72">
-              <input type="text" placeholder="Search student by name or ID..." value="${uiState.entryFilter.search}" oninput="updateEntrySearch(this.value)" class="w-full px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-400" />
+              <input id="entryStudentSearch" type="text" placeholder="Search student by name or ID..." value="${escapeHtml(uiState.entryFilter.search)}" oninput="updateEntrySearch(this.value)" class="w-full px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-400" />
             </div>
           </div>
 
@@ -1911,6 +1914,14 @@ function updateEntrySubject(val) {
 
 function updateEntrySearch(val) {
   uiState.entryFilter.search = val;
+  const input = document.getElementById('entryStudentSearch');
+  const cursor = input?.selectionStart ?? val.length;
+  renderApp();
+  const updatedInput = document.getElementById('entryStudentSearch');
+  if (updatedInput) {
+    updatedInput.focus();
+    updatedInput.setSelectionRange(cursor, cursor);
+  }
 }
 
 function rerenderKeepPosition() {
