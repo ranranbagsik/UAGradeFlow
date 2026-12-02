@@ -29,7 +29,8 @@ const PUBLIC_FILES = new Map([
   ['/index.html', ['index.html', 'text/html; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
   ['/styles.css', ['styles.css', 'text/css; charset=utf-8']],
-  ['/assets/ua-logo.png', ['assets/ua-logo.png', 'image/png']]
+  ['/assets/ua-logo.png', ['assets/ua-logo.png', 'image/png']],
+  ['/assets/ua-campus-background.png', ['assets/ua-campus-background.png', 'image/png']]
 ]);
 
 const MAX_BODY_BYTES = 1024 * 1024;

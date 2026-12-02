@@ -1,4 +1,42 @@
 /* Glassmorphism Panel Styles */
+.login-page {
+  isolation: isolate;
+  background: #050b1d;
+}
+.login-page::before,
+.login-page::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.login-page::before {
+  z-index: -2;
+  background: url("/assets/ua-campus-background.png") center 52% / cover no-repeat;
+  transform: scale(1.015);
+}
+.login-page::after {
+  z-index: -1;
+  background:
+    linear-gradient(90deg, rgba(2, 6, 23, 0.78), rgba(2, 6, 23, 0.48) 52%, rgba(2, 6, 23, 0.72)),
+    linear-gradient(0deg, rgba(2, 6, 23, 0.72), rgba(2, 6, 23, 0.2) 55%, rgba(2, 6, 23, 0.48));
+}
+.login-page__content .glass-panel {
+  background: rgba(10, 18, 37, 0.88);
+  border-color: rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+@media (max-width: 640px) {
+  .login-page::before {
+    background-position: 55% center;
+  }
+  .login-page::after {
+    background: linear-gradient(rgba(2, 6, 23, 0.58), rgba(2, 6, 23, 0.78));
+  }
+}
+
 .glass-panel {
 background: rgba(255, 255, 255, 0.85);
 backdrop-filter: blur(16px);

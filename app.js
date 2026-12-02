@@ -1003,8 +1003,7 @@ function formatGwa(val) {
    ========================================================================== */
 function renderLoginPage() {
   return `
-    <div class="min-h-screen w-full flex flex-col justify-center items-center p-4 bg-slate-100 dark:bg-slate-950 text-slate-800 dark:text-slate-100 relative overflow-hidden transition-colors duration-200">
-      <div class="absolute inset-0 bg-[radial-gradient(circle_at_top_right,_var(--tw-gradient-stops))] from-blue-100/60 dark:from-blue-900/40 via-slate-100 dark:via-slate-950 to-slate-200 dark:to-slate-950 pointer-events-none"></div>
+    <div class="login-page min-h-screen w-full flex flex-col justify-center items-center p-4 text-slate-100 relative overflow-hidden transition-colors duration-200">
       
       <button type="button" onclick="toggleTheme()" class="absolute top-5 right-5 z-20 p-2.5 rounded-full bg-slate-200/80 dark:bg-slate-800/80 text-slate-700 dark:text-amber-400 border border-slate-300 dark:border-slate-700 shadow-md hover:scale-105 transition-all">
         <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -1014,7 +1013,7 @@ function renderLoginPage() {
         </svg>
       </button>
 
-      <div class="w-full max-w-md space-y-6 relative z-10">
+      <div class="login-page__content w-full max-w-md space-y-6 relative z-10">
         <div class="text-center space-y-3">
           <div class="inline-block p-3 rounded-2xl bg-white/80 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700/80 shadow-2xl">
             ${getUASealSVG("w-16 h-16")}
