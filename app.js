@@ -2780,6 +2780,18 @@ function renderSubjectsPage() {
           <button type="button" onclick="openSubjectEditor()" class="px-4 py-2.5 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-bold text-xs shadow-md">+ Add Curriculum Subject</button>
         </div>
 
+        <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3" aria-label="Choose an academic program">
+          ${appState.courses.map(course => {
+            const selected = filters.course === course.code;
+            const courseSubjects = allSubjects.filter(subject => subject.course === course.code);
+            const encodedCourse = encodeURIComponent(course.code);
+            return `<button type="button" aria-pressed="${selected}" onclick="updateCurriculumFilter('course','${encodedCourse}')" class="text-left rounded-2xl border p-4 transition ${selected ? 'border-amber-400 bg-amber-500/10 ring-2 ring-amber-400/30' : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/60 hover:border-brand-400 dark:hover:border-amber-400'}">
+              <span class="flex items-start justify-between gap-3"><span><span class="block text-sm font-black text-slate-900 dark:text-white">${escapeHtml(course.code)}</span><span class="block text-xs text-slate-500 dark:text-slate-400 mt-1">${escapeHtml(course.name)}</span></span><span class="shrink-0 rounded-full px-2.5 py-1 text-[10px] font-extrabold ${selected ? 'bg-amber-500 text-slate-950' : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300'}">${courseSubjects.length} subject${courseSubjects.length === 1 ? '' : 's'}</span></span>
+              <span class="block mt-3 text-[11px] font-bold ${selected ? 'text-amber-700 dark:text-amber-300' : 'text-brand-600 dark:text-slate-400'}">${selected ? 'Currently viewing subjects' : 'Click to view subjects'} →</span>
+            </button>`;
+          }).join('')}
+        </div>
+
         <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-3">
           <select aria-label="Filter by program" onchange="updateCurriculumFilter('course', this.value)" class="${field}">
             ${option('all', 'All Programs', filters.course === 'all')}
@@ -2831,6 +2843,9 @@ function renderSubjectsPage() {
 }
 
 function updateCurriculumFilter(key, value) {
+  if (key === 'course') {
+    try { value = decodeURIComponent(value); } catch {}
+  }
   uiState.curriculumFilters[key] = value;
   renderApp();
 }
