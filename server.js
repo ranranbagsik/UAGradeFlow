@@ -539,7 +539,7 @@ async function getAuthUserById(userId) {
       databaseCode = JSON.parse(details).code || databaseCode;
     } catch {}
     console.error(`Supabase Auth user lookup failed (HTTP ${response.status}, code ${databaseCode}).`);
-    throw Object.assign(new Error('Could not verify the existing student account.'), {
+    throw Object.assign(new Error('Could not verify the existing sign-in account.'), {
       statusCode: 502
     });
   }
@@ -568,7 +568,7 @@ async function permanentlyDeleteAuthUser(userId) {
       databaseCode = JSON.parse(details).code || databaseCode;
     } catch {}
     console.error(`Supabase Auth account deletion failed (HTTP ${response.status}, code ${databaseCode}).`);
-    throw Object.assign(new Error('The student Auth account could not be deleted.'), {
+    throw Object.assign(new Error('The linked sign-in account could not be deleted.'), {
       statusCode: 502
     });
   }
@@ -1379,6 +1379,97 @@ async function handleAuthRequest(request, response, url) {
     const updated = { ...teacher, assignments: [...nextById.values()], assignmentHistory };
     await adminRestRequest('teachers', 'PATCH', { data: updated, updated_at: new Date().toISOString() }, { id: `eq.${username}` });
     return sendJson(response, 200, { success: true, assignments: activeTeacherAssignments(updated) });
+  }
+
+  if (url.pathname === '/api/auth/delete-teacher' && request.method === 'POST') {
+    const admin = getSessionProfile(await verifySupabaseSession(getBearerToken(request)));
+    if (admin.role !== 'administrator') return sendJson(response, 403, { error: 'Only administrators may delete faculty accounts.' });
+    requireServiceRole();
+
+    const body = await readJsonBody(request);
+    const username = String(body.username || '').trim().toLowerCase();
+    if (!/^[a-z0-9._-]{3,32}$/.test(username)) return sendJson(response, 400, { error: 'A valid faculty username is required.' });
+
+    const [teacherRows, profile] = await Promise.all([
+      adminRestRequest('teachers', 'GET', undefined, { id: `eq.${username}` }),
+      findProfile(username)
+    ]);
+    const teacherRow = Array.isArray(teacherRows) ? teacherRows[0] : null;
+    if (!teacherRow || !profile || String(profile.role || '').toLowerCase() !== 'teacher') {
+      return sendJson(response, 404, { error: 'Faculty record was not found.' });
+    }
+
+    const [profileRows, authUser, sectionRows] = await Promise.all([
+      adminRestRequest('profiles', 'GET', undefined, { id: `eq.${profile.id}` }),
+      getAuthUserById(profile.id),
+      adminRestRequest('sections', 'GET')
+    ]);
+    const profileRow = Array.isArray(profileRows) ? profileRows[0] : null;
+    const authMatches = authUser && authUser.id === profile.id && profileRow &&
+      String(authUser.email || '').toLowerCase() === String(profile.email || '').toLowerCase() &&
+      String(authUser.app_metadata?.role || '').toLowerCase() === 'teacher' &&
+      String(authUser.app_metadata?.username || '').toLowerCase() === username;
+    if (!authMatches) {
+      return sendJson(response, 409, { error: 'The faculty profile and sign-in account do not match. No records were deleted.' });
+    }
+
+    const affectedSections = (Array.isArray(sectionRows) ? sectionRows : [])
+      .filter(row => String((row.data || row).adviserId || '') === username);
+    const changedSections = [];
+    const clearedAdviserSections = [];
+    let authBanned = false;
+    let teacherDeleted = false;
+    let profileDeleted = false;
+    let authDeleted = false;
+
+    try {
+      await updateAuthUserById(profile.id, { ban_duration: '876000h' });
+      authBanned = true;
+
+      for (const row of affectedSections) {
+        const priorData = row.data || row;
+        const nextData = {
+          ...priorData,
+          adviserId: null,
+          adviserHistory: [
+            ...(Array.isArray(priorData.adviserHistory) ? priorData.adviserHistory : []),
+            { adviserId: username, replacedBy: null, changedAt: new Date().toISOString() }
+          ]
+        };
+        await adminRestRequest('sections', 'PATCH', {
+          data: nextData,
+          updated_at: new Date().toISOString()
+        }, { id: `eq.${row.id}` });
+        changedSections.push({ id: row.id, row });
+        clearedAdviserSections.push({ id: row.id, ...nextData });
+      }
+
+      await adminRestRequest('teachers', 'DELETE', undefined, { id: `eq.${username}` });
+      teacherDeleted = true;
+      await adminRestRequest('profiles', 'DELETE', undefined, { id: `eq.${profile.id}` });
+      profileDeleted = true;
+      await permanentlyDeleteAuthUser(profile.id);
+      authDeleted = true;
+    } catch (error) {
+      if (!authDeleted) {
+        if (profileDeleted) await adminRestRequest('profiles', 'POST', [profileRow]).catch(rollbackError => console.error('Faculty profile rollback failed:', rollbackError.message));
+        if (teacherDeleted) await adminRestRequest('teachers', 'POST', [teacherRow]).catch(rollbackError => console.error('Faculty record rollback failed:', rollbackError.message));
+        for (const { id, row } of changedSections.reverse()) {
+          await adminRestRequest('sections', 'PATCH', {
+            data: row.data || row,
+            updated_at: row.updated_at || new Date().toISOString()
+          }, { id: `eq.${id}` }).catch(rollbackError => console.error('Section adviser rollback failed:', rollbackError.message));
+        }
+        if (authBanned) await updateAuthUserById(profile.id, { ban_duration: 'none' }).catch(rollbackError => console.error('Faculty sign-in rollback failed:', rollbackError.message));
+      }
+      throw error;
+    }
+
+    return sendJson(response, 200, {
+      success: true,
+      username,
+      clearedAdviserSections
+    });
   }
 
   if (url.pathname === '/api/auth/set-teacher-status' && request.method === 'POST') {
