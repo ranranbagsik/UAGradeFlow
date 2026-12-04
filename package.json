@@ -1,0 +1,14 @@
+{
+  "name": "ua-gradeflow",
+  "version": "1.0.0",
+  "private": true,
+  "engines": {
+    "node": ">=22.9"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server.js",
+    "check": "node --check app.js && node --check server.js && node --check api/index.js && node --check scripts/provision-admin.js",
+    "provision:admin": "node --env-file=.env scripts/provision-admin.js",
+    "test": "node --test test/*.test.js"
+  }
+}
